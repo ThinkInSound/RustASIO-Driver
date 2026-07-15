@@ -10,10 +10,12 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+mod wasapi;
+
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{HMODULE, MAX_PATH};
@@ -52,7 +54,7 @@ const IID_ICLASSFACTORY: GUID = GUID {
     data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 };
 
-fn guid_eq(a: &GUID, b: &GUID) -> bool {
+pub(crate) fn guid_eq(a: &GUID, b: &GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
 }
 
@@ -75,7 +77,9 @@ type AsioError = i32;
 const ASIO_TRUE: AsioBool = 1;
 const ASE_OK: AsioError = 0;
 const ASE_NOT_PRESENT: AsioError = -1000;
+const ASE_HW_MALFUNCTION: AsioError = -999;
 const ASE_INVALID_PARAMETER: AsioError = -998;
+const ASE_INVALID_MODE: AsioError = -997;
 const ASE_NO_CLOCK: AsioError = -995;
 
 const ASIOST_FLOAT32_LSB: i32 = 19;
@@ -201,12 +205,16 @@ unsafe impl Send for SendFnPtr {}
 /// in-flight callback can never touch freed memory.
 struct Engine {
     storage: Arc<Vec<Box<[f32]>>>, // shared with the thread — see rule above
+    /// [L half0, L half1, R half0, R half1] pointers into `storage`
+    asio_bufs: [*const f32; 4],
     buffer_size: i32,
     buffer_switch: SendFnPtr,
     running: Arc<AtomicBool>,
     thread_alive: Arc<AtomicBool>,
     sample_pos: Arc<AtomicU64>,
+    underruns: Arc<AtomicU64>,
 }
+unsafe impl Send for Engine {}
 
 impl Engine {
     /// Ask the thread to exit and give it up to ~250 ms to actually leave
@@ -247,8 +255,10 @@ fn engine_of(d: &Driver) -> std::sync::MutexGuard<'_, Option<Engine>> {
 
 static OBJECT_COUNT: AtomicU32 = AtomicU32::new(0);
 static LOCK_COUNT: AtomicU32 = AtomicU32::new(0);
-// f64 bits of the pretend sample rate; hosts expect set/get to round-trip.
+// Device facts discovered by init()'s probe; defaults until then.
 static SAMPLE_RATE_BITS: AtomicU64 = AtomicU64::new(0x40E7700000000000); // 48000.0
+static PERIOD_FRAMES: AtomicU32 = AtomicU32::new(128);
+static LAST_HR: AtomicI32 = AtomicI32::new(0);
 
 fn driver_new() -> *mut Driver {
     OBJECT_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -299,7 +309,20 @@ unsafe extern "system" fn drv_release(this: *mut Driver) -> u32 {
 }
 
 unsafe extern "system" fn drv_init(_this: *mut Driver, _sys_handle: *mut c_void) -> AsioBool {
-    ASIO_TRUE
+    // Discover what a shared IAudioClient3 stream would get right now; this
+    // feeds getBufferSize/getSampleRate before any stream exists.
+    match wasapi::probe() {
+        Ok(info) => {
+            SAMPLE_RATE_BITS.store((info.rate as f64).to_bits(), Ordering::Release);
+            PERIOD_FRAMES.store(info.period_frames, Ordering::Release);
+            LAST_HR.store(0, Ordering::Release);
+            ASIO_TRUE
+        }
+        Err(hr) => {
+            LAST_HR.store(hr, Ordering::Release);
+            0 // ASIOFalse — host will show a driver error and ask us why
+        }
+    }
 }
 
 unsafe extern "system" fn drv_get_driver_name(_this: *mut Driver, name: *mut u8) {
@@ -311,7 +334,13 @@ unsafe extern "system" fn drv_get_driver_version(_this: *mut Driver) -> i32 {
 }
 
 unsafe extern "system" fn drv_get_error_message(_this: *mut Driver, text: *mut u8) {
-    put_cstr(text, "RustASIO: audio engine not implemented yet (milestone 1)", 124);
+    let hr = LAST_HR.load(Ordering::Acquire);
+    let msg = if hr == 0 {
+        "RustASIO: no error".to_string()
+    } else {
+        format!("RustASIO: WASAPI error HRESULT {:#010X}", hr as u32)
+    };
+    put_cstr(text, &msg, 124);
 }
 
 unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
@@ -326,41 +355,38 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
     e.running.store(true, Ordering::Release);
     e.thread_alive.store(true, Ordering::Release);
 
-    let running = e.running.clone();
-    let alive = e.thread_alive.clone();
-    let pos = e.sample_pos.clone();
-    let switch = e.buffer_switch;
-    let frames = e.buffer_size as u64;
-    let storage_keepalive = e.storage.clone();
-    let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
+    let init_result = Arc::new(AtomicI32::new(0));
+    let params = wasapi::RenderParams {
+        running: e.running.clone(),
+        thread_alive: e.thread_alive.clone(),
+        sample_pos: e.sample_pos.clone(),
+        init_result: init_result.clone(),
+        underruns: e.underruns.clone(),
+        buffer_switch: e.buffer_switch.0,
+        asio_bufs: e.asio_bufs,
+        frames: e.buffer_size as u32,
+        storage_keepalive: e.storage.clone(),
+    };
+    drop(eng); // don't hold the mutex through the handshake below
 
     // Detached on purpose — see the Engine teardown rule.
-    std::thread::spawn(move || {
-        let _storage = storage_keepalive; // outlives any in-flight callback
-        // Wall-clock pacing with drift correction; precision needs here are
-        // mild (silence sink). M3 replaces this with WASAPI event waits.
-        let period = Duration::from_secs_f64(frames as f64 / rate);
-        let mut index: i32 = 0;
-        let mut next = Instant::now() + period;
-        while running.load(Ordering::Acquire) {
-            let now = Instant::now();
-            if next > now {
-                std::thread::sleep(next - now);
-            } else {
-                next = now; // fell behind; don't burst to catch up
+    std::thread::spawn(move || wasapi::run_render(params));
+
+    // Handshake: report a real verdict to the host instead of failing later.
+    for _ in 0..400 {
+        match init_result.load(Ordering::Acquire) {
+            0 => std::thread::sleep(Duration::from_millis(5)),
+            1 => return ASE_OK,
+            hr => {
+                LAST_HR.store(hr, Ordering::Release);
+                if let Some(e) = engine_of(&*this).as_mut() {
+                    e.running.store(false, Ordering::Release);
+                }
+                return ASE_HW_MALFUNCTION;
             }
-            next += period;
-            pos.fetch_add(frames, Ordering::AcqRel);
-            // Last-moment check narrows the stop()-to-callback race window.
-            if !running.load(Ordering::Acquire) {
-                break;
-            }
-            unsafe { (switch.0)(index, ASIO_TRUE) };
-            index ^= 1;
         }
-        alive.store(false, Ordering::Release);
-    });
-    ASE_OK
+    }
+    ASE_OK // thread still probing after 2 s; let it come up in the background
 }
 
 unsafe extern "system" fn drv_stop(this: *mut Driver) -> AsioError {
@@ -397,7 +423,12 @@ unsafe extern "system" fn drv_get_latencies(
     output: *mut i32,
 ) -> AsioError {
     *input = 0;
-    *output = engine_of(&*this).as_ref().map_or(128, |e| e.buffer_size);
+    // ASIO buffer + the shared engine's own period of buffering. Refined
+    // against real endpoint padding in M4.
+    let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
+    *output = engine_of(&*this)
+        .as_ref()
+        .map_or(2 * period, |e| e.buffer_size + period);
     ASE_OK
 }
 
@@ -408,15 +439,19 @@ unsafe extern "system" fn drv_get_buffer_size(
     preferred: *mut i32,
     granularity: *mut i32,
 ) -> AsioError {
-    *min = 64;
-    *max = 512;
-    *preferred = 128;
-    *granularity = -1; // powers of two between min and max
+    // M3a bridges 1:1 to the device's IAudioClient3 engine period — exactly
+    // one legal ASIO buffer size, like FlexASIO with a pinned bufferSize.
+    let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
+    *min = period;
+    *max = period;
+    *preferred = period;
+    *granularity = 0;
     ASE_OK
 }
 
 unsafe extern "system" fn drv_can_sample_rate(_this: *mut Driver, rate: f64) -> AsioError {
-    if rate == 44100.0 || rate == 48000.0 {
+    // Shared mode adopts the mix format; only the device's own rate works.
+    if rate == f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire)) {
         ASE_OK
     } else {
         ASE_NO_CLOCK
@@ -429,9 +464,8 @@ unsafe extern "system" fn drv_get_sample_rate(_this: *mut Driver, rate: *mut f64
 }
 
 unsafe extern "system" fn drv_set_sample_rate(_this: *mut Driver, rate: f64) -> AsioError {
-    if rate == 44100.0 || rate == 48000.0 {
-        SAMPLE_RATE_BITS.store(rate.to_bits(), Ordering::Release);
-        ASE_OK
+    if rate == f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire)) {
+        ASE_OK // already there; nothing to change in shared mode
     } else {
         ASE_NO_CLOCK
     }
@@ -513,28 +547,46 @@ unsafe extern "system" fn drv_create_buffers(
     let mut eng = engine_of(&*this);
     eng.take(); // drop any previous engine (stops its thread via Drop)
 
+    if buffer_size != PERIOD_FRAMES.load(Ordering::Acquire) as i32 {
+        return ASE_INVALID_MODE; // only the device engine period is bridgeable
+    }
+
     let infos =
         std::slice::from_raw_parts_mut(buffer_infos as *mut AsioBufferInfo, num_channels as usize);
-    let mut storage = Vec::with_capacity(num_channels as usize * 2);
+    let mut storage: Vec<Box<[f32]>> = Vec::with_capacity(6);
+    let mut asio_bufs: [*const f32; 4] = [std::ptr::null(); 4];
     for info in infos.iter_mut() {
         if info.is_input != 0 || info.channel_num < 0 || info.channel_num > 1 {
             return ASE_INVALID_PARAMETER; // we advertise outputs 0/1 only
         }
-        for half in &mut info.buffers {
+        for (half, slot) in info.buffers.iter_mut().enumerate() {
             let mut buf = vec![0f32; buffer_size as usize].into_boxed_slice();
-            *half = buf.as_mut_ptr() as *mut c_void;
+            *slot = buf.as_mut_ptr() as *mut c_void;
+            asio_bufs[info.channel_num as usize * 2 + half] = buf.as_ptr();
             storage.push(buf);
+        }
+    }
+    // Host may open a single channel; feed the other side silence.
+    for pair in [0usize, 2] {
+        if asio_bufs[pair].is_null() {
+            for half in 0..2 {
+                let buf = vec![0f32; buffer_size as usize].into_boxed_slice();
+                asio_bufs[pair + half] = buf.as_ptr();
+                storage.push(buf);
+            }
         }
     }
 
     let cbs = &*(callbacks as *const AsioCallbacks);
     *eng = Some(Engine {
         storage: Arc::new(storage),
+        asio_bufs,
         buffer_size,
         buffer_switch: SendFnPtr(cbs.buffer_switch),
         running: Arc::new(AtomicBool::new(false)),
         thread_alive: Arc::new(AtomicBool::new(false)),
         sample_pos: Arc::new(AtomicU64::new(0)),
+        underruns: Arc::new(AtomicU64::new(0)),
     });
     ASE_OK
 }
@@ -557,12 +609,17 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     // Placeholder panel (M4 replaces this with real settings UI). Called on
     // the host's UI thread; blocking modal is fine here.
     let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
-    let buffer = engine_of(&*this)
-        .as_ref()
-        .map_or("not created".to_string(), |e| format!("{} samples", e.buffer_size));
+    let (buffer, underruns) = {
+        let eng = engine_of(&*this);
+        (
+            eng.as_ref()
+                .map_or("not created".to_string(), |e| format!("{} samples", e.buffer_size)),
+            eng.as_ref().map_or(0, |e| e.underruns.load(Ordering::Acquire)),
+        )
+    };
     let text = format!(
-        "RustASIO v0.1 (milestone 2)\n\nSample rate: {rate} Hz\nBuffer: {buffer}\n\
-         Engine: silent placeholder — no audio device attached yet.\n\
+        "RustASIO v0.1 (milestone 3a)\n\nMode: WASAPI shared (IAudioClient3)\n\
+         Sample rate: {rate} Hz\nBuffer: {buffer}\nDevice timeouts: {underruns}\n\n\
          Settings UI arrives in a later milestone."
     );
     MessageBoxW(
@@ -694,7 +751,7 @@ pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
 
 // ── registration ──────────────────────────────────────────────────────────────
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
