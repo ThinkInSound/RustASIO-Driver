@@ -1,0 +1,575 @@
+//! RustASIO — Milestone 1: a registerable x64 ASIO driver shell.
+//!
+//! Goal: appear in Ableton Live's ASIO driver list, survive instantiation
+//! and buffer-size negotiation with stubbed answers, crash nothing. There
+//! is no audio engine yet: `createBuffers`/`start` politely refuse, so a
+//! host that tries to run audio gets a clean driver error, not a hang.
+//!
+//! ASIO protocol constants and struct layouts are transcribed as interface
+//! facts (sizes, orders, numeric values), not copied SDK text.
+
+#![allow(non_snake_case, clippy::missing_safety_doc)]
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use windows_sys::core::GUID;
+use windows_sys::Win32::Foundation::{HMODULE, MAX_PATH};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyW, RegDeleteTreeW, RegSetValueExW, HKEY,
+    HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, REG_SZ,
+};
+
+// ── identity ──────────────────────────────────────────────────────────────────
+
+// {8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB} — RustASIO's CLSID. ASIO quirk:
+// hosts also pass this same GUID as the IID in QueryInterface.
+const CLSID_RUSTASIO: GUID = GUID {
+    data1: 0x8B85C19A,
+    data2: 0x3E4F,
+    data3: 0x4D2B,
+    data4: [0x9C, 0x71, 0x52, 0xA1, 0xE4, 0xD0, 0xF3, 0xAB],
+};
+const CLSID_STR: &str = "{8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB}";
+const DRIVER_NAME: &str = "RustASIO";
+
+const IID_IUNKNOWN: GUID = GUID {
+    data1: 0x00000000,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const IID_ICLASSFACTORY: GUID = GUID {
+    data1: 0x00000001,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+
+fn guid_eq(a: &GUID, b: &GUID) -> bool {
+    a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
+}
+
+// ── HRESULTs ──────────────────────────────────────────────────────────────────
+
+type HRESULT = i32;
+const S_OK: HRESULT = 0;
+const S_FALSE: HRESULT = 1;
+const E_FAIL: HRESULT = 0x80004005u32 as i32;
+const E_POINTER: HRESULT = 0x80004003u32 as i32;
+const E_NOINTERFACE: HRESULT = 0x80004002u32 as i32;
+const CLASS_E_NOAGGREGATION: HRESULT = 0x80040110u32 as i32;
+const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x80040111u32 as i32;
+
+// ── ASIO protocol facts ───────────────────────────────────────────────────────
+
+type AsioBool = i32; // ASIOTrue = 1, ASIOFalse = 0
+type AsioError = i32;
+
+const ASIO_TRUE: AsioBool = 1;
+const ASE_OK: AsioError = 0;
+const ASE_NOT_PRESENT: AsioError = -1000;
+const ASE_INVALID_PARAMETER: AsioError = -998;
+const ASE_NO_CLOCK: AsioError = -995;
+
+const ASIOST_FLOAT32_LSB: i32 = 19;
+
+#[repr(C)]
+struct AsioSamples {
+    hi: u32,
+    lo: u32,
+}
+
+#[repr(C)]
+struct AsioChannelInfo {
+    channel: i32,
+    is_input: AsioBool,
+    is_active: AsioBool,
+    channel_group: i32,
+    sample_type: i32,
+    name: [u8; 32],
+}
+
+#[repr(C)]
+struct AsioClockSource {
+    index: i32,
+    associated_channel: i32,
+    associated_group: i32,
+    is_current_source: AsioBool,
+    name: [u8; 32],
+}
+
+// ── IASIO vtable: 3 IUnknown + 21 ASIO slots, exact SDK order ─────────────────
+
+#[repr(C)]
+struct IASIOVtbl {
+    // IUnknown
+    query_interface: unsafe extern "system" fn(*mut Driver, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut Driver) -> u32,
+    release: unsafe extern "system" fn(*mut Driver) -> u32,
+    // IASIO — reorder anything here and the host jumps into garbage
+    init: unsafe extern "system" fn(*mut Driver, *mut c_void) -> AsioBool,
+    get_driver_name: unsafe extern "system" fn(*mut Driver, *mut u8),
+    get_driver_version: unsafe extern "system" fn(*mut Driver) -> i32,
+    get_error_message: unsafe extern "system" fn(*mut Driver, *mut u8),
+    start: unsafe extern "system" fn(*mut Driver) -> AsioError,
+    stop: unsafe extern "system" fn(*mut Driver) -> AsioError,
+    get_channels: unsafe extern "system" fn(*mut Driver, *mut i32, *mut i32) -> AsioError,
+    get_latencies: unsafe extern "system" fn(*mut Driver, *mut i32, *mut i32) -> AsioError,
+    get_buffer_size: unsafe extern "system" fn(*mut Driver, *mut i32, *mut i32, *mut i32, *mut i32) -> AsioError,
+    can_sample_rate: unsafe extern "system" fn(*mut Driver, f64) -> AsioError,
+    get_sample_rate: unsafe extern "system" fn(*mut Driver, *mut f64) -> AsioError,
+    set_sample_rate: unsafe extern "system" fn(*mut Driver, f64) -> AsioError,
+    get_clock_sources: unsafe extern "system" fn(*mut Driver, *mut AsioClockSource, *mut i32) -> AsioError,
+    set_clock_source: unsafe extern "system" fn(*mut Driver, i32) -> AsioError,
+    get_sample_position: unsafe extern "system" fn(*mut Driver, *mut AsioSamples, *mut AsioSamples) -> AsioError,
+    get_channel_info: unsafe extern "system" fn(*mut Driver, *mut AsioChannelInfo) -> AsioError,
+    create_buffers: unsafe extern "system" fn(*mut Driver, *mut c_void, i32, i32, *mut c_void) -> AsioError,
+    dispose_buffers: unsafe extern "system" fn(*mut Driver) -> AsioError,
+    control_panel: unsafe extern "system" fn(*mut Driver) -> AsioError,
+    future: unsafe extern "system" fn(*mut Driver, i32, *mut c_void) -> AsioError,
+    output_ready: unsafe extern "system" fn(*mut Driver) -> AsioError,
+}
+
+static VTBL: IASIOVtbl = IASIOVtbl {
+    query_interface: drv_query_interface,
+    add_ref: drv_add_ref,
+    release: drv_release,
+    init: drv_init,
+    get_driver_name: drv_get_driver_name,
+    get_driver_version: drv_get_driver_version,
+    get_error_message: drv_get_error_message,
+    start: drv_start,
+    stop: drv_stop,
+    get_channels: drv_get_channels,
+    get_latencies: drv_get_latencies,
+    get_buffer_size: drv_get_buffer_size,
+    can_sample_rate: drv_can_sample_rate,
+    get_sample_rate: drv_get_sample_rate,
+    set_sample_rate: drv_set_sample_rate,
+    get_clock_sources: drv_get_clock_sources,
+    set_clock_source: drv_set_clock_source,
+    get_sample_position: drv_get_sample_position,
+    get_channel_info: drv_get_channel_info,
+    create_buffers: drv_create_buffers,
+    dispose_buffers: drv_dispose_buffers,
+    control_panel: drv_control_panel,
+    future: drv_future,
+    output_ready: drv_output_ready,
+};
+
+// ── driver object ─────────────────────────────────────────────────────────────
+
+#[repr(C)]
+struct Driver {
+    vtbl: *const IASIOVtbl, // must stay the first field
+    refs: AtomicU32,
+}
+
+static OBJECT_COUNT: AtomicU32 = AtomicU32::new(0);
+static LOCK_COUNT: AtomicU32 = AtomicU32::new(0);
+// f64 bits of the pretend sample rate; hosts expect set/get to round-trip.
+static SAMPLE_RATE_BITS: AtomicU64 = AtomicU64::new(0x40E7700000000000); // 48000.0
+
+fn driver_new() -> *mut Driver {
+    OBJECT_COUNT.fetch_add(1, Ordering::AcqRel);
+    Box::into_raw(Box::new(Driver {
+        vtbl: &VTBL,
+        refs: AtomicU32::new(1),
+    }))
+}
+
+/// Copy a NUL-terminated string into a caller-owned char buffer.
+unsafe fn put_cstr(dst: *mut u8, src: &str, cap: usize) {
+    let n = src.len().min(cap - 1);
+    std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
+    *dst.add(n) = 0;
+}
+
+unsafe extern "system" fn drv_query_interface(
+    this: *mut Driver,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    // ASIO hosts ask for the driver's own CLSID as the interface id.
+    if guid_eq(&*riid, &IID_IUNKNOWN) || guid_eq(&*riid, &CLSID_RUSTASIO) {
+        drv_add_ref(this);
+        *ppv = this as *mut c_void;
+        S_OK
+    } else {
+        *ppv = std::ptr::null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn drv_add_ref(this: *mut Driver) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "system" fn drv_release(this: *mut Driver) -> u32 {
+    let left = (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+    if left == 0 {
+        drop(Box::from_raw(this));
+        OBJECT_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+    left
+}
+
+unsafe extern "system" fn drv_init(_this: *mut Driver, _sys_handle: *mut c_void) -> AsioBool {
+    ASIO_TRUE
+}
+
+unsafe extern "system" fn drv_get_driver_name(_this: *mut Driver, name: *mut u8) {
+    put_cstr(name, DRIVER_NAME, 32);
+}
+
+unsafe extern "system" fn drv_get_driver_version(_this: *mut Driver) -> i32 {
+    1
+}
+
+unsafe extern "system" fn drv_get_error_message(_this: *mut Driver, text: *mut u8) {
+    put_cstr(text, "RustASIO: audio engine not implemented yet (milestone 1)", 124);
+}
+
+unsafe extern "system" fn drv_start(_this: *mut Driver) -> AsioError {
+    ASE_NOT_PRESENT
+}
+
+unsafe extern "system" fn drv_stop(_this: *mut Driver) -> AsioError {
+    ASE_OK
+}
+
+unsafe extern "system" fn drv_get_channels(
+    _this: *mut Driver,
+    num_inputs: *mut i32,
+    num_outputs: *mut i32,
+) -> AsioError {
+    *num_inputs = 0;
+    *num_outputs = 2;
+    ASE_OK
+}
+
+unsafe extern "system" fn drv_get_latencies(
+    _this: *mut Driver,
+    input: *mut i32,
+    output: *mut i32,
+) -> AsioError {
+    *input = 0;
+    *output = 128;
+    ASE_OK
+}
+
+unsafe extern "system" fn drv_get_buffer_size(
+    _this: *mut Driver,
+    min: *mut i32,
+    max: *mut i32,
+    preferred: *mut i32,
+    granularity: *mut i32,
+) -> AsioError {
+    *min = 64;
+    *max = 512;
+    *preferred = 128;
+    *granularity = -1; // powers of two between min and max
+    ASE_OK
+}
+
+unsafe extern "system" fn drv_can_sample_rate(_this: *mut Driver, rate: f64) -> AsioError {
+    if rate == 44100.0 || rate == 48000.0 {
+        ASE_OK
+    } else {
+        ASE_NO_CLOCK
+    }
+}
+
+unsafe extern "system" fn drv_get_sample_rate(_this: *mut Driver, rate: *mut f64) -> AsioError {
+    *rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
+    ASE_OK
+}
+
+unsafe extern "system" fn drv_set_sample_rate(_this: *mut Driver, rate: f64) -> AsioError {
+    if rate == 44100.0 || rate == 48000.0 {
+        SAMPLE_RATE_BITS.store(rate.to_bits(), Ordering::Release);
+        ASE_OK
+    } else {
+        ASE_NO_CLOCK
+    }
+}
+
+unsafe extern "system" fn drv_get_clock_sources(
+    _this: *mut Driver,
+    clocks: *mut AsioClockSource,
+    num: *mut i32,
+) -> AsioError {
+    if *num >= 1 && !clocks.is_null() {
+        let c = &mut *clocks;
+        c.index = 0;
+        c.associated_channel = -1;
+        c.associated_group = -1;
+        c.is_current_source = ASIO_TRUE;
+        c.name = [0; 32];
+        put_cstr(c.name.as_mut_ptr(), "Internal", 32);
+    }
+    *num = 1;
+    ASE_OK
+}
+
+unsafe extern "system" fn drv_set_clock_source(_this: *mut Driver, index: i32) -> AsioError {
+    if index == 0 {
+        ASE_OK
+    } else {
+        ASE_INVALID_PARAMETER
+    }
+}
+
+unsafe extern "system" fn drv_get_sample_position(
+    _this: *mut Driver,
+    pos: *mut AsioSamples,
+    stamp: *mut AsioSamples,
+) -> AsioError {
+    (*pos).hi = 0;
+    (*pos).lo = 0;
+    (*stamp).hi = 0;
+    (*stamp).lo = 0;
+    ASE_OK
+}
+
+unsafe extern "system" fn drv_get_channel_info(
+    _this: *mut Driver,
+    info: *mut AsioChannelInfo,
+) -> AsioError {
+    let info = &mut *info;
+    if info.is_input != 0 || info.channel < 0 || info.channel > 1 {
+        return ASE_INVALID_PARAMETER;
+    }
+    info.is_active = 0;
+    info.channel_group = 0;
+    info.sample_type = ASIOST_FLOAT32_LSB;
+    info.name = [0; 32];
+    let name = if info.channel == 0 { "Out L" } else { "Out R" };
+    put_cstr(info.name.as_mut_ptr(), name, 32);
+    ASE_OK
+}
+
+unsafe extern "system" fn drv_create_buffers(
+    _this: *mut Driver,
+    _buffer_infos: *mut c_void,
+    _num_channels: i32,
+    _buffer_size: i32,
+    _callbacks: *mut c_void,
+) -> AsioError {
+    ASE_NOT_PRESENT // no engine yet; host shows a driver error instead of hanging
+}
+
+unsafe extern "system" fn drv_dispose_buffers(_this: *mut Driver) -> AsioError {
+    ASE_OK
+}
+
+unsafe extern "system" fn drv_control_panel(_this: *mut Driver) -> AsioError {
+    ASE_NOT_PRESENT
+}
+
+unsafe extern "system" fn drv_future(
+    _this: *mut Driver,
+    _selector: i32,
+    _opt: *mut c_void,
+) -> AsioError {
+    ASE_NOT_PRESENT
+}
+
+unsafe extern "system" fn drv_output_ready(_this: *mut Driver) -> AsioError {
+    ASE_NOT_PRESENT
+}
+
+// ── class factory (static, no allocation) ─────────────────────────────────────
+
+#[repr(C)]
+struct ClassFactory {
+    vtbl: *const IClassFactoryVtbl,
+}
+
+#[repr(C)]
+struct IClassFactoryVtbl {
+    query_interface: unsafe extern "system" fn(*mut ClassFactory, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut ClassFactory) -> u32,
+    release: unsafe extern "system" fn(*mut ClassFactory) -> u32,
+    create_instance: unsafe extern "system" fn(*mut ClassFactory, *mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    lock_server: unsafe extern "system" fn(*mut ClassFactory, i32) -> HRESULT,
+}
+
+static FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
+    query_interface: fac_query_interface,
+    add_ref: fac_add_ref,
+    release: fac_release,
+    create_instance: fac_create_instance,
+    lock_server: fac_lock_server,
+};
+
+static FACTORY: ClassFactory = ClassFactory { vtbl: &FACTORY_VTBL };
+
+// The factory is a static with an interior raw pointer; sharing it across
+// threads is fine because it is immutable and its methods are thread-safe.
+unsafe impl Sync for ClassFactory {}
+
+unsafe extern "system" fn fac_query_interface(
+    this: *mut ClassFactory,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    if guid_eq(&*riid, &IID_IUNKNOWN) || guid_eq(&*riid, &IID_ICLASSFACTORY) {
+        *ppv = this as *mut c_void;
+        S_OK
+    } else {
+        *ppv = std::ptr::null_mut();
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn fac_add_ref(_this: *mut ClassFactory) -> u32 {
+    1 // static lifetime; refcounting is a no-op
+}
+
+unsafe extern "system" fn fac_release(_this: *mut ClassFactory) -> u32 {
+    1
+}
+
+unsafe extern "system" fn fac_create_instance(
+    _this: *mut ClassFactory,
+    outer: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    *ppv = std::ptr::null_mut();
+    if !outer.is_null() {
+        return CLASS_E_NOAGGREGATION;
+    }
+    let drv = driver_new();
+    let hr = drv_query_interface(drv, riid, ppv);
+    drv_release(drv); // drop the construction ref; on QI failure this frees
+    hr
+}
+
+unsafe extern "system" fn fac_lock_server(_this: *mut ClassFactory, lock: i32) -> HRESULT {
+    if lock != 0 {
+        LOCK_COUNT.fetch_add(1, Ordering::AcqRel);
+    } else {
+        LOCK_COUNT.fetch_sub(1, Ordering::AcqRel);
+    }
+    S_OK
+}
+
+// ── DLL exports ───────────────────────────────────────────────────────────────
+
+#[no_mangle]
+pub unsafe extern "system" fn DllGetClassObject(
+    rclsid: *const GUID,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if !guid_eq(&*rclsid, &CLSID_RUSTASIO) {
+        return CLASS_E_CLASSNOTAVAILABLE;
+    }
+    fac_query_interface(&FACTORY as *const _ as *mut ClassFactory, riid, ppv)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
+    if OBJECT_COUNT.load(Ordering::Acquire) == 0 && LOCK_COUNT.load(Ordering::Acquire) == 0 {
+        S_OK
+    } else {
+        S_FALSE
+    }
+}
+
+// ── registration ──────────────────────────────────────────────────────────────
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn dll_path() -> Option<String> {
+    unsafe {
+        let mut module: HMODULE = std::ptr::null_mut();
+        if GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            dll_path as *const u16,
+            &mut module,
+        ) == 0
+        {
+            return None;
+        }
+        let mut buf = [0u16; MAX_PATH as usize];
+        let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32);
+        if n == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..n as usize]))
+    }
+}
+
+unsafe fn set_reg_value(root: HKEY, subkey: &str, value_name: Option<&str>, data: &str) -> bool {
+    let mut key: HKEY = std::ptr::null_mut();
+    if RegCreateKeyW(root, wide(subkey).as_ptr(), &mut key) != 0 {
+        return false;
+    }
+    let name = value_name.map(wide);
+    let data_w = wide(data);
+    let ok = RegSetValueExW(
+        key,
+        name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
+        0,
+        REG_SZ,
+        data_w.as_ptr() as *const u8,
+        (data_w.len() * 2) as u32,
+    ) == 0;
+    RegCloseKey(key);
+    ok
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
+    let Some(path) = dll_path() else { return E_FAIL };
+
+    // COM hive: how the loader finds the DLL from the CLSID.
+    let clsid_key = format!("CLSID\\{CLSID_STR}");
+    let inproc_key = format!("CLSID\\{CLSID_STR}\\InProcServer32");
+    // ASIO hive: how hosts discover the driver exists.
+    let asio_key = format!("SOFTWARE\\ASIO\\{DRIVER_NAME}");
+
+    let ok = set_reg_value(HKEY_CLASSES_ROOT, &clsid_key, None, DRIVER_NAME)
+        && set_reg_value(HKEY_CLASSES_ROOT, &inproc_key, None, &path)
+        && set_reg_value(HKEY_CLASSES_ROOT, &inproc_key, Some("ThreadingModel"), "Both")
+        && set_reg_value(HKEY_LOCAL_MACHINE, &asio_key, Some("CLSID"), CLSID_STR)
+        && set_reg_value(HKEY_LOCAL_MACHINE, &asio_key, Some("Description"), "RustASIO (Milestone 1)");
+
+    if ok {
+        S_OK
+    } else {
+        E_FAIL // almost always: not elevated
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
+    let clsid_key = wide(&format!("CLSID\\{CLSID_STR}"));
+    let asio_key = wide(&format!("SOFTWARE\\ASIO\\{DRIVER_NAME}"));
+    let a = RegDeleteTreeW(HKEY_CLASSES_ROOT, clsid_key.as_ptr());
+    let b = RegDeleteTreeW(HKEY_LOCAL_MACHINE, asio_key.as_ptr());
+    if a == 0 && b == 0 {
+        S_OK
+    } else {
+        E_FAIL
+    }
+}
