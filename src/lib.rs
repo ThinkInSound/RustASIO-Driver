@@ -271,33 +271,48 @@ static MODE_RESOLVED: AtomicU32 = AtomicU32::new(wasapi::MODE_SHARED as u32);
 // 0 = no input, 1 = mic usable at the render rate, negative = probe HRESULT
 static INPUT_AVAILABLE: AtomicI32 = AtomicI32::new(0);
 
-/// Mode selection from %USERPROFILE%\RustASIO.toml (`mode = "exclusive"`,
-/// `"shared"`, or `"auto"`). Missing/unreadable file means auto: take the
-/// low-latency path when the device allows it, degrade gracefully when not.
-fn config_mode() -> u8 {
-    let path = std::env::var_os("USERPROFILE").map(|p| {
-        let mut p = std::path::PathBuf::from(p);
-        p.push("RustASIO.toml");
-        p
-    });
-    if let Some(path) = path {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            for line in text.lines() {
-                let line = line.trim();
-                if let Some(value) = line.strip_prefix("mode") {
-                    let value = value.trim_start_matches(['=', ' ', '\t', '"']);
-                    if value.starts_with("exclusive") {
-                        return wasapi::MODE_EXCLUSIVE;
-                    }
-                    if value.starts_with("shared") {
-                        return wasapi::MODE_SHARED;
-                    }
-                    return wasapi::MODE_AUTO;
-                }
-            }
+/// One value from %USERPROFILE%\RustASIO.toml — line-oriented on purpose,
+/// the config is two known keys, not general TOML.
+fn config_value(key: &str) -> Option<String> {
+    let mut path = std::path::PathBuf::from(std::env::var_os("USERPROFILE")?);
+    path.push("RustASIO.toml");
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix(key) {
+            let value = value.trim_start_matches(['=', ' ', '\t', '"']);
+            return Some(value.trim_end_matches('"').to_string());
         }
     }
-    wasapi::MODE_AUTO
+    None
+}
+
+/// Mode selection (`mode = "exclusive"` | `"shared"` | `"auto"`). Missing or
+/// unreadable means auto: take the low-latency path when the device allows
+/// it, degrade gracefully when not.
+fn config_mode() -> u8 {
+    match config_value("mode").as_deref() {
+        Some(v) if v.starts_with("exclusive") => wasapi::MODE_EXCLUSIVE,
+        Some(v) if v.starts_with("shared") => wasapi::MODE_SHARED,
+        _ => wasapi::MODE_AUTO,
+    }
+}
+
+/// Preferred ASIO buffer (`buffer = <frames>`), snapped to the nearest
+/// supported size — 1/2/4 × the device engine period; the period itself when
+/// unset. Ableton takes the driver's preferred size as *the* buffer size, so
+/// this key is how the user picks until the panel dialog lands.
+fn preferred_frames(period: i32) -> i32 {
+    let want = config_value("buffer")
+        .and_then(|v| v.split_whitespace().next().and_then(|n| n.parse::<i32>().ok()))
+        .unwrap_or(period);
+    let mut best = period;
+    for k in [2, 4] {
+        if (k * period - want).abs() < (best - want).abs() {
+            best = k * period;
+        }
+    }
+    best
 }
 
 fn driver_new() -> *mut Driver {
@@ -420,7 +435,8 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
         input_state: e.input_state.clone(),
         ring_drops: e.ring_drops.clone(),
         ring_dry: e.ring_dry.clone(),
-        frames: e.buffer_size as u32,
+        frames: PERIOD_FRAMES.load(Ordering::Acquire),
+        asio_frames: e.buffer_size as u32,
         mode: MODE_RESOLVED.load(Ordering::Acquire) as u8,
         storage_keepalive: e.storage.clone(),
     };
@@ -497,13 +513,13 @@ unsafe extern "system" fn drv_get_buffer_size(
     preferred: *mut i32,
     granularity: *mut i32,
 ) -> AsioError {
-    // M3a bridges 1:1 to the device's IAudioClient3 engine period — exactly
-    // one legal ASIO buffer size, like FlexASIO with a pinned bufferSize.
+    // The device engine period is the floor; the host may also take 2× or 4×
+    // (bufferSwitch aggregated over k periods, endpoint still fed per period).
     let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
     *min = period;
-    *max = period;
-    *preferred = period;
-    *granularity = 0;
+    *max = 4 * period;
+    *preferred = preferred_frames(period);
+    *granularity = -1; // powers of two between min and max
     ASE_OK
 }
 
@@ -619,8 +635,9 @@ unsafe extern "system" fn drv_create_buffers(
     let mut eng = engine_of(&*this);
     eng.take(); // drop any previous engine (stops its thread via Drop)
 
-    if buffer_size != PERIOD_FRAMES.load(Ordering::Acquire) as i32 {
-        return ASE_INVALID_MODE; // only the device engine period is bridgeable
+    let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
+    if buffer_size != period && buffer_size != 2 * period && buffer_size != 4 * period {
+        return ASE_INVALID_MODE; // must be 1/2/4 × the device engine period
     }
 
     let input_ok = INPUT_AVAILABLE.load(Ordering::Acquire) == 1;
@@ -741,14 +758,18 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
         wasapi::MODE_EXCLUSIVE => "WASAPI exclusive (event-driven)",
         _ => "WASAPI shared (IAudioClient3)",
     };
+    let period = PERIOD_FRAMES.load(Ordering::Acquire);
     let text = format!(
-        "RustASIO v0.1 (milestone 3c)\n\nMode: {mode}\n\
-         Sample rate: {rate} Hz\nBuffer: {buffer}\nInput: {input}\n\
+        "RustASIO v0.1 (milestone 4)\n\nMode: {mode}\n\
+         Sample rate: {rate} Hz\nBuffer: {buffer} (device period {period})\n\
+         Input: {input}\n\
          Device timeouts: {underruns}\n\
          Input clock slips: {drift} (drift compensation, harmless)\n\
          Input dry reads: {dry} (should stay 0 after warmup)\n\n\
-         Mode config: %USERPROFILE%\\RustASIO.toml (mode = \"auto\" | \
-         \"exclusive\" | \"shared\").\nSettings UI arrives in a later milestone."
+         Config: %USERPROFILE%\\RustASIO.toml\n\
+         mode = \"auto\" | \"exclusive\" | \"shared\"\n\
+         buffer = <frames> (snapped to 1/2/4 x period; applies on next \
+         driver reload)\nSettings dialog arrives later in M4."
     );
     MessageBoxW(
         std::ptr::null_mut(),

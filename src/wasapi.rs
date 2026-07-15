@@ -815,7 +815,11 @@ pub struct RenderParams {
     pub ring_drops: Arc<AtomicU64>,
     /// pops from an empty ring (capture clock slow / packet gap too big)
     pub ring_dry: Arc<AtomicU64>,
+    /// WASAPI engine period in frames — the event/stream granularity
     pub frames: u32,
+    /// ASIO double-buffer size: 1/2/4 × frames; bufferSwitch fires once per
+    /// ASIO buffer while the endpoint is fed every period
+    pub asio_frames: u32,
     pub mode: u8,
     /// keeps the ASIO buffer memory alive as long as this thread can run
     pub storage_keepalive: Arc<Vec<Box<[f32]>>>,
@@ -933,8 +937,10 @@ pub fn run_render(p: RenderParams) {
 
         // Capture is best-effort: failure downgrades to silent inputs and is
         // reported via input_state, never blocks the output path.
-        let frames_usz = p.frames.max(64) as usize;
-        let mut ring = Ring::new(8 * frames_usz);
+        // Ring geometry scales with the ASIO buffer: inputs are consumed in
+        // asio_frames bursts, so priming and watermarks must too.
+        let asio_usz = p.asio_frames.max(64) as usize;
+        let mut ring = Ring::new(8 * asio_usz);
         let capture = if p.with_input {
             match open_capture(session.rate) {
                 Ok(c) => {
@@ -942,7 +948,7 @@ pub fn run_render(p: RenderParams) {
                     // Prime with silence: capture packets arrive in ~10 ms
                     // bursts while the render loop pops every period, so the
                     // fill level needs headroom to never bottom out.
-                    for _ in 0..2 * frames_usz {
+                    for _ in 0..2 * asio_usz {
                         ring.push(0.0, 0.0);
                     }
                     Some(c)
@@ -960,7 +966,7 @@ pub fn run_render(p: RenderParams) {
         // the ring walked to a boundary). Keep the fill level in a window by
         // slipping at most one frame per round — inaudible, unlike the
         // boundary grind.
-        let ring_hi = 4 * frames_usz;
+        let ring_hi = 4 * asio_usz;
 
         let hr = com_call!(session.client, IAudioClient3Vtbl, Start);
         if hr < 0 {
@@ -973,6 +979,10 @@ pub fn run_render(p: RenderParams) {
         let frames = p.frames as usize;
         let exclusive = session.mode == MODE_EXCLUSIVE;
         let mut index: i32 = 0;
+        // ASIO buffer = k engine periods: the host switches once, the device
+        // is fed k times from slices of the same half.
+        let k = (p.asio_frames / p.frames).max(1) as i32;
+        let mut sub: i32 = 0;
 
         // Real-time loop: no allocation, no logging; anomalies go to atomics.
         while p.running.load(Ordering::Acquire) {
@@ -1001,39 +1011,45 @@ pub fn run_render(p: RenderParams) {
                 if !p.running.load(Ordering::Acquire) {
                     break;
                 }
-                // Feed the ASIO input half before handing it to the host.
+                // Drain every period so device packets never back up, even
+                // though the host only sees them once per ASIO buffer.
                 if let Some(cap) = &capture {
                     drain_capture(cap, &mut ring);
-                    // Drift compensation: a fast capture clock creeps the
-                    // fill level up, a slow one bleeds it down. Slip at most
-                    // one frame per round to hold the window.
-                    if ring.len > ring_hi {
-                        ring.pop();
-                        p.ring_drops.fetch_add(1, Ordering::AcqRel);
-                    } else if ring.len < frames_usz / 2 {
-                        ring.dup_last();
-                        p.ring_drops.fetch_add(1, Ordering::AcqRel);
-                    }
-                    let in_l = p.asio_in_bufs[index as usize] as *mut f32;
-                    let in_r = p.asio_in_bufs[2 + index as usize] as *mut f32;
-                    for i in 0..frames {
-                        let (l, r) = match ring.pop() {
-                            Some(v) => v,
-                            None => {
-                                p.ring_dry.fetch_add(1, Ordering::AcqRel);
-                                (0.0, 0.0)
-                            }
-                        };
-                        if !in_l.is_null() {
-                            *in_l.add(i) = l;
-                        }
-                        if !in_r.is_null() {
-                            *in_r.add(i) = r;
-                        }
-                    }
                 }
-                // Host reads inputs and fills outputs during this call.
-                (p.buffer_switch)(index, 1);
+                if sub == 0 {
+                    // Feed the ASIO input half before handing it to the host.
+                    if capture.is_some() {
+                        // Drift compensation: a fast capture clock creeps the
+                        // fill level up, a slow one bleeds it down. Slip at
+                        // most one frame per switch to hold the window.
+                        if ring.len > ring_hi {
+                            ring.pop();
+                            p.ring_drops.fetch_add(1, Ordering::AcqRel);
+                        } else if ring.len < asio_usz / 2 {
+                            ring.dup_last();
+                            p.ring_drops.fetch_add(1, Ordering::AcqRel);
+                        }
+                        let in_l = p.asio_in_bufs[index as usize] as *mut f32;
+                        let in_r = p.asio_in_bufs[2 + index as usize] as *mut f32;
+                        for i in 0..p.asio_frames as usize {
+                            let (l, r) = match ring.pop() {
+                                Some(v) => v,
+                                None => {
+                                    p.ring_dry.fetch_add(1, Ordering::AcqRel);
+                                    (0.0, 0.0)
+                                }
+                            };
+                            if !in_l.is_null() {
+                                *in_l.add(i) = l;
+                            }
+                            if !in_r.is_null() {
+                                *in_r.add(i) = r;
+                            }
+                        }
+                    }
+                    // Host reads inputs and fills outputs during this call.
+                    (p.buffer_switch)(index, 1);
+                }
 
                 let mut data: *mut u8 = std::ptr::null_mut();
                 if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
@@ -1041,10 +1057,11 @@ pub fn run_render(p: RenderParams) {
                 {
                     break;
                 }
+                let off = sub as usize * frames;
                 write_frames(
                     data,
-                    p.asio_bufs[index as usize],
-                    p.asio_bufs[2 + index as usize],
+                    p.asio_bufs[index as usize].add(off),
+                    p.asio_bufs[2 + index as usize].add(off),
                     frames,
                     ch,
                     session.fmt,
@@ -1053,7 +1070,11 @@ pub fn run_render(p: RenderParams) {
 
                 p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
                 p.sample_qpc.store(qpc_nanos(), Ordering::Release);
-                index ^= 1;
+                sub += 1;
+                if sub == k {
+                    sub = 0;
+                    index ^= 1;
+                }
                 rounds -= 1;
             }
         }
