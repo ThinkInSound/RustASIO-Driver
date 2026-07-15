@@ -1014,13 +1014,6 @@ pub fn run_render(p: RenderParams) {
         // boundary grind.
         let ring_hi = 4 * asio_usz;
 
-        let hr = com_call!(session.client, IAudioClient3Vtbl, Start);
-        if hr < 0 {
-            drop(session);
-            return fail(hr, &p, owns_com);
-        }
-        p.init_result.store(1, Ordering::Release);
-
         let timeout_ms = ((4 * 1000 * p.frames as u64) / session.rate as u64).max(8) as u32;
         let frames = p.frames as usize;
         let exclusive = session.mode == MODE_EXCLUSIVE;
@@ -1029,11 +1022,18 @@ pub fn run_render(p: RenderParams) {
         // is fed k times from slices of the same half.
         let k = (p.asio_frames / p.frames).max(1) as i32;
         let mut sub: i32 = 0;
+        // Deferred helper wake-up: half to request after the current slice
+        // lands in the endpoint (-1 = none). See the boundary comment.
+        let mut kick: i32 = -1;
 
         // k > 1: a synchronous switch would give the host one period to
         // render k periods of audio (crackled at 1024 on the reference
         // machine). Instead a helper thread runs bufferSwitch one ASIO
         // buffer ahead: the host fills half B while the device drains A.
+        // ALL of this happens before Start(): the first host render has no
+        // deadline while the clock is stopped. Missing the very first period
+        // once permanently degraded this device to every-other-period event
+        // signaling — heard as half-speed crackle (measured 2026-07-15).
         let fill_request = Arc::new(AtomicI32::new(-1));
         let fill_done = Arc::new(AtomicI32::new(-1));
         let fill_event = Arc::new(OwnedEvent(CreateEventW(
@@ -1043,7 +1043,6 @@ pub fn run_render(p: RenderParams) {
             std::ptr::null(),
         )));
         if k > 1 {
-            // First half is filled synchronously — no deadline before Start.
             if capture.is_some() {
                 fill_asio_inputs(&p, &mut ring, 0, ring_hi);
             }
@@ -1073,6 +1072,13 @@ pub fn run_render(p: RenderParams) {
             });
         }
 
+        let hr = com_call!(session.client, IAudioClient3Vtbl, Start);
+        if hr < 0 {
+            drop(session);
+            return fail(hr, &p, owns_com);
+        }
+        p.init_result.store(1, Ordering::Release);
+
         // Real-time loop: no allocation, no logging; anomalies go to atomics.
         while p.running.load(Ordering::Acquire) {
             let wait = WaitForSingleObject(session.event, timeout_ms);
@@ -1084,8 +1090,9 @@ pub fn run_render(p: RenderParams) {
                 break; // wait failed outright — event handle died
             }
 
-            // Exclusive event streams hand over exactly one period per event;
-            // shared streams may have room for several.
+            // Exclusive event streams hand over exactly one period per event
+            // (GetCurrentPadding is meaningless there); shared streams may
+            // have room for several.
             let mut rounds = if exclusive {
                 1usize
             } else {
@@ -1134,11 +1141,14 @@ pub fn run_render(p: RenderParams) {
                     }
                     // This half is ready to stream; hand the other one to the
                     // host — it has the whole ASIO buffer duration to render.
+                    // The wake-up is deferred until this round's slice is in
+                    // the endpoint: SetEvent immediately hands the core to the
+                    // boosted helper, and the device drains dry while the host
+                    // renders (measured: halved the event cadence).
                     if capture.is_some() {
                         fill_asio_inputs(&p, &mut ring, index ^ 1, ring_hi);
                     }
-                    fill_request.store(index ^ 1, Ordering::Release);
-                    SetEvent(fill_event.0);
+                    kick = index ^ 1;
                 }
 
                 let mut data: *mut u8 = std::ptr::null_mut();
@@ -1158,6 +1168,11 @@ pub fn run_render(p: RenderParams) {
                 );
                 com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer, p.frames, 0);
 
+                if kick >= 0 {
+                    fill_request.store(kick, Ordering::Release);
+                    SetEvent(fill_event.0);
+                    kick = -1;
+                }
                 p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
                 p.sample_qpc.store(qpc_nanos(), Ordering::Release);
                 sub += 1;
