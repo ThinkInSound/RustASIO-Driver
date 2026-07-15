@@ -19,7 +19,7 @@ use windows_sys::Win32::System::Com::{
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, SetThreadPriority, WaitForSingleObject,
+    CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForSingleObject,
     THREAD_PRIORITY_TIME_CRITICAL,
 };
 
@@ -815,6 +815,9 @@ pub struct RenderParams {
     pub ring_drops: Arc<AtomicU64>,
     /// pops from an empty ring (capture clock slow / packet gap too big)
     pub ring_dry: Arc<AtomicU64>,
+    /// aggregated-buffer periods played as silence because the host had not
+    /// finished rendering its half in time (k > 1 pipeline only)
+    pub late_switches: Arc<AtomicU64>,
     /// WASAPI engine period in frames — the event/stream granularity
     pub frames: u32,
     /// ASIO double-buffer size: 1/2/4 × frames; bufferSwitch fires once per
@@ -825,6 +828,49 @@ pub struct RenderParams {
     pub storage_keepalive: Arc<Vec<Box<[f32]>>>,
 }
 unsafe impl Send for RenderParams {}
+
+/// Auto-reset event shared by the render and switch threads; the last Arc
+/// clone dropped closes the handle, so neither thread can signal a dead one.
+struct OwnedEvent(HANDLE);
+unsafe impl Send for OwnedEvent {}
+unsafe impl Sync for OwnedEvent {}
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Drift-adjust the ring and pop one ASIO buffer into the input half.
+/// Render thread only — the ring is single-owner.
+unsafe fn fill_asio_inputs(p: &RenderParams, ring: &mut Ring, index: i32, ring_hi: usize) {
+    // Drift compensation: a fast capture clock creeps the fill level up, a
+    // slow one bleeds it down. Slip at most one frame per switch to hold the
+    // window.
+    if ring.len > ring_hi {
+        ring.pop();
+        p.ring_drops.fetch_add(1, Ordering::AcqRel);
+    } else if ring.len < p.asio_frames.max(64) as usize / 2 {
+        ring.dup_last();
+        p.ring_drops.fetch_add(1, Ordering::AcqRel);
+    }
+    let in_l = p.asio_in_bufs[index as usize] as *mut f32;
+    let in_r = p.asio_in_bufs[2 + index as usize] as *mut f32;
+    for i in 0..p.asio_frames as usize {
+        let (l, r) = match ring.pop() {
+            Some(v) => v,
+            None => {
+                p.ring_dry.fetch_add(1, Ordering::AcqRel);
+                (0.0, 0.0)
+            }
+        };
+        if !in_l.is_null() {
+            *in_l.add(i) = l;
+        }
+        if !in_r.is_null() {
+            *in_r.add(i) = r;
+        }
+    }
+}
 
 fn enable_pro_audio_scheduling() {
     unsafe {
@@ -984,6 +1030,49 @@ pub fn run_render(p: RenderParams) {
         let k = (p.asio_frames / p.frames).max(1) as i32;
         let mut sub: i32 = 0;
 
+        // k > 1: a synchronous switch would give the host one period to
+        // render k periods of audio (crackled at 1024 on the reference
+        // machine). Instead a helper thread runs bufferSwitch one ASIO
+        // buffer ahead: the host fills half B while the device drains A.
+        let fill_request = Arc::new(AtomicI32::new(-1));
+        let fill_done = Arc::new(AtomicI32::new(-1));
+        let fill_event = Arc::new(OwnedEvent(CreateEventW(
+            std::ptr::null(),
+            0,
+            0,
+            std::ptr::null(),
+        )));
+        if k > 1 {
+            // First half is filled synchronously — no deadline before Start.
+            if capture.is_some() {
+                fill_asio_inputs(&p, &mut ring, 0, ring_hi);
+            }
+            (p.buffer_switch)(0, 1);
+            fill_done.store(0, Ordering::Release);
+
+            let running = p.running.clone();
+            let request = fill_request.clone();
+            let done = fill_done.clone();
+            let event = fill_event.clone();
+            let switch = p.buffer_switch;
+            let keepalive = p.storage_keepalive.clone();
+            std::thread::spawn(move || {
+                enable_pro_audio_scheduling();
+                loop {
+                    WaitForSingleObject(event.0, 250);
+                    if !running.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let want = request.swap(-1, Ordering::AcqRel);
+                    if want >= 0 {
+                        switch(want, 1);
+                        done.store(want, Ordering::Release);
+                    }
+                }
+                drop(keepalive); // abandoned-callback safety, same as render
+            });
+        }
+
         // Real-time loop: no allocation, no logging; anomalies go to atomics.
         while p.running.load(Ordering::Acquire) {
             let wait = WaitForSingleObject(session.event, timeout_ms);
@@ -1016,39 +1105,40 @@ pub fn run_render(p: RenderParams) {
                 if let Some(cap) = &capture {
                     drain_capture(cap, &mut ring);
                 }
-                if sub == 0 {
-                    // Feed the ASIO input half before handing it to the host.
+                if k == 1 {
+                    // Direct path: switch and copy in the same round — the
+                    // host's budget is the period, which equals its buffer.
                     if capture.is_some() {
-                        // Drift compensation: a fast capture clock creeps the
-                        // fill level up, a slow one bleeds it down. Slip at
-                        // most one frame per switch to hold the window.
-                        if ring.len > ring_hi {
-                            ring.pop();
-                            p.ring_drops.fetch_add(1, Ordering::AcqRel);
-                        } else if ring.len < asio_usz / 2 {
-                            ring.dup_last();
-                            p.ring_drops.fetch_add(1, Ordering::AcqRel);
-                        }
-                        let in_l = p.asio_in_bufs[index as usize] as *mut f32;
-                        let in_r = p.asio_in_bufs[2 + index as usize] as *mut f32;
-                        for i in 0..p.asio_frames as usize {
-                            let (l, r) = match ring.pop() {
-                                Some(v) => v,
-                                None => {
-                                    p.ring_dry.fetch_add(1, Ordering::AcqRel);
-                                    (0.0, 0.0)
-                                }
-                            };
-                            if !in_l.is_null() {
-                                *in_l.add(i) = l;
-                            }
-                            if !in_r.is_null() {
-                                *in_r.add(i) = r;
-                            }
-                        }
+                        fill_asio_inputs(&p, &mut ring, index, ring_hi);
                     }
                     // Host reads inputs and fills outputs during this call.
                     (p.buffer_switch)(index, 1);
+                } else if sub == 0 {
+                    if fill_done.load(Ordering::Acquire) != index {
+                        // Host hasn't finished this half: play one period of
+                        // silence instead of a torn buffer, retry next event.
+                        let mut data: *mut u8 = std::ptr::null_mut();
+                        if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
+                            p.frames, &mut data) < 0
+                        {
+                            break;
+                        }
+                        std::ptr::write_bytes(data, 0, frames * ch * bytes_per_sample);
+                        com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer,
+                            p.frames, 0);
+                        p.late_switches.fetch_add(1, Ordering::AcqRel);
+                        p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
+                        p.sample_qpc.store(qpc_nanos(), Ordering::Release);
+                        rounds -= 1;
+                        continue;
+                    }
+                    // This half is ready to stream; hand the other one to the
+                    // host — it has the whole ASIO buffer duration to render.
+                    if capture.is_some() {
+                        fill_asio_inputs(&p, &mut ring, index ^ 1, ring_hi);
+                    }
+                    fill_request.store(index ^ 1, Ordering::Release);
+                    SetEvent(fill_event.0);
                 }
 
                 let mut data: *mut u8 = std::ptr::null_mut();

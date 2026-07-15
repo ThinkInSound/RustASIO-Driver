@@ -230,6 +230,8 @@ struct Engine {
     /// QPC nanoseconds latched when sample_pos last advanced
     sample_qpc: Arc<AtomicU64>,
     underruns: Arc<AtomicU64>,
+    /// k>1 pipeline: periods played silent because the host missed its half
+    late_switches: Arc<AtomicU64>,
     /// stops the config watcher thread (detached; signal only, never join)
     watcher_stop: Arc<AtomicBool>,
 }
@@ -472,6 +474,7 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
         input_state: e.input_state.clone(),
         ring_drops: e.ring_drops.clone(),
         ring_dry: e.ring_dry.clone(),
+        late_switches: e.late_switches.clone(),
         frames: PERIOD_FRAMES.load(Ordering::Acquire),
         asio_frames: e.buffer_size as u32,
         mode: MODE_RESOLVED.load(Ordering::Acquire) as u8,
@@ -532,12 +535,14 @@ unsafe extern "system" fn drv_get_latencies(
     input: *mut i32,
     output: *mut i32,
 ) -> AsioError {
-    // ASIO buffer + one engine period of buffering per direction. Refined
-    // against real endpoint padding in M4.
+    // ASIO buffer + one engine period per direction; aggregated buffers
+    // (k > 1) render one ASIO buffer ahead, which adds a buffer of latency.
+    // Refined against real endpoint padding later in M4.
     let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
-    let out = engine_of(&*this)
-        .as_ref()
-        .map_or(2 * period, |e| e.buffer_size + period);
+    let out = engine_of(&*this).as_ref().map_or(2 * period, |e| {
+        let pipeline = if e.buffer_size > period { e.buffer_size } else { 0 };
+        e.buffer_size + period + pipeline
+    });
     *input = if INPUT_AVAILABLE.load(Ordering::Acquire) == 1 { out } else { 0 };
     *output = out;
     ASE_OK
@@ -735,6 +740,7 @@ unsafe extern "system" fn drv_create_buffers(
         sample_pos: Arc::new(AtomicU64::new(0)),
         sample_qpc: Arc::new(AtomicU64::new(0)),
         underruns: Arc::new(AtomicU64::new(0)),
+        late_switches: Arc::new(AtomicU64::new(0)),
         watcher_stop: watcher_stop.clone(),
     });
     drop(eng);
@@ -805,7 +811,7 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     // Placeholder panel (M4 replaces this with real settings UI). Called on
     // the host's UI thread; blocking modal is fine here.
     let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
-    let (buffer, underruns, input_live, drift, dry) = {
+    let (buffer, underruns, input_live, drift, dry, late) = {
         let eng = engine_of(&*this);
         (
             eng.as_ref()
@@ -814,6 +820,7 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
             eng.as_ref().map_or(0, |e| e.input_state.load(Ordering::Acquire)),
             eng.as_ref().map_or(0, |e| e.ring_drops.load(Ordering::Acquire)),
             eng.as_ref().map_or(0, |e| e.ring_dry.load(Ordering::Acquire)),
+            eng.as_ref().map_or(0, |e| e.late_switches.load(Ordering::Acquire)),
         )
     };
     let input = match (INPUT_AVAILABLE.load(Ordering::Acquire), input_live) {
@@ -837,6 +844,8 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
          Sample rate: {rate} Hz\nBuffer: {buffer} (device period {period})\n\
          Input: {input}\n\
          Device timeouts: {underruns}\n\
+         Host deadline misses: {late} (should stay 0; grows = host too \
+         slow for this buffer)\n\
          Input clock slips: {drift} (drift compensation, harmless)\n\
          Input dry reads: {dry} (should stay 0 after warmup)\n\n\
          Config: %USERPROFILE%\\RustASIO.toml\n\
