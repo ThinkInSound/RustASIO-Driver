@@ -207,6 +207,10 @@ struct Engine {
     storage: Arc<Vec<Box<[f32]>>>, // shared with the thread — see rule above
     /// [L half0, L half1, R half0, R half1] pointers into `storage`
     asio_bufs: [*const f32; 4],
+    /// input channels, same layout; null when the host opened none
+    asio_in_bufs: [*const f32; 4],
+    with_input: bool,
+    input_state: Arc<AtomicI32>,
     buffer_size: i32,
     buffer_switch: SendFnPtr,
     running: Arc<AtomicBool>,
@@ -260,6 +264,8 @@ static SAMPLE_RATE_BITS: AtomicU64 = AtomicU64::new(0x40E7700000000000); // 4800
 static PERIOD_FRAMES: AtomicU32 = AtomicU32::new(128);
 static LAST_HR: AtomicI32 = AtomicI32::new(0);
 static MODE_RESOLVED: AtomicU32 = AtomicU32::new(wasapi::MODE_SHARED as u32);
+// 0 = no input, 1 = mic usable at the render rate, negative = probe HRESULT
+static INPUT_AVAILABLE: AtomicI32 = AtomicI32::new(0);
 
 /// Mode selection from %USERPROFILE%\RustASIO.toml (`mode = "exclusive"`,
 /// `"shared"`, or `"auto"`). Missing/unreadable file means auto: take the
@@ -347,6 +353,13 @@ unsafe extern "system" fn drv_init(_this: *mut Driver, _sys_handle: *mut c_void)
             SAMPLE_RATE_BITS.store((info.rate as f64).to_bits(), Ordering::Release);
             PERIOD_FRAMES.store(info.period_frames, Ordering::Release);
             MODE_RESOLVED.store(info.resolved_mode as u32, Ordering::Release);
+            INPUT_AVAILABLE.store(
+                match wasapi::probe_input(info.rate) {
+                    Ok(()) => 1,
+                    Err(hr) => hr.min(-1),
+                },
+                Ordering::Release,
+            );
             LAST_HR.store(0, Ordering::Release);
             ASIO_TRUE
         }
@@ -396,6 +409,9 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
         underruns: e.underruns.clone(),
         buffer_switch: e.buffer_switch.0,
         asio_bufs: e.asio_bufs,
+        asio_in_bufs: e.asio_in_bufs,
+        with_input: e.with_input,
+        input_state: e.input_state.clone(),
         frames: e.buffer_size as u32,
         mode: MODE_RESOLVED.load(Ordering::Acquire) as u8,
         storage_keepalive: e.storage.clone(),
@@ -445,7 +461,7 @@ unsafe extern "system" fn drv_get_channels(
     num_inputs: *mut i32,
     num_outputs: *mut i32,
 ) -> AsioError {
-    *num_inputs = 0;
+    *num_inputs = if INPUT_AVAILABLE.load(Ordering::Acquire) == 1 { 2 } else { 0 };
     *num_outputs = 2;
     ASE_OK
 }
@@ -455,13 +471,14 @@ unsafe extern "system" fn drv_get_latencies(
     input: *mut i32,
     output: *mut i32,
 ) -> AsioError {
-    *input = 0;
-    // ASIO buffer + the shared engine's own period of buffering. Refined
+    // ASIO buffer + one engine period of buffering per direction. Refined
     // against real endpoint padding in M4.
     let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
-    *output = engine_of(&*this)
+    let out = engine_of(&*this)
         .as_ref()
         .map_or(2 * period, |e| e.buffer_size + period);
+    *input = if INPUT_AVAILABLE.load(Ordering::Acquire) == 1 { out } else { 0 };
+    *output = out;
     ASE_OK
 }
 
@@ -552,14 +569,22 @@ unsafe extern "system" fn drv_get_channel_info(
     info: *mut AsioChannelInfo,
 ) -> AsioError {
     let info = &mut *info;
-    if info.is_input != 0 || info.channel < 0 || info.channel > 1 {
+    if info.channel < 0 || info.channel > 1 {
+        return ASE_INVALID_PARAMETER;
+    }
+    if info.is_input != 0 && INPUT_AVAILABLE.load(Ordering::Acquire) != 1 {
         return ASE_INVALID_PARAMETER;
     }
     info.is_active = 0;
     info.channel_group = 0;
     info.sample_type = ASIOST_FLOAT32_LSB;
     info.name = [0; 32];
-    let name = if info.channel == 0 { "Out L" } else { "Out R" };
+    let name = match (info.is_input != 0, info.channel) {
+        (false, 0) => "Out L",
+        (false, _) => "Out R",
+        (true, 0) => "In L",
+        (true, _) => "In R",
+    };
     put_cstr(info.name.as_mut_ptr(), name, 32);
     ASE_OK
 }
@@ -574,7 +599,7 @@ unsafe extern "system" fn drv_create_buffers(
     if buffer_infos.is_null() || callbacks.is_null() {
         return ASE_INVALID_PARAMETER;
     }
-    if num_channels < 1 || num_channels > 2 || !(1..=8192).contains(&buffer_size) {
+    if num_channels < 1 || num_channels > 4 || !(1..=8192).contains(&buffer_size) {
         return ASE_INVALID_PARAMETER;
     }
     let mut eng = engine_of(&*this);
@@ -584,22 +609,35 @@ unsafe extern "system" fn drv_create_buffers(
         return ASE_INVALID_MODE; // only the device engine period is bridgeable
     }
 
+    let input_ok = INPUT_AVAILABLE.load(Ordering::Acquire) == 1;
     let infos =
         std::slice::from_raw_parts_mut(buffer_infos as *mut AsioBufferInfo, num_channels as usize);
-    let mut storage: Vec<Box<[f32]>> = Vec::with_capacity(6);
+    let mut storage: Vec<Box<[f32]>> = Vec::with_capacity(10);
     let mut asio_bufs: [*const f32; 4] = [std::ptr::null(); 4];
+    let mut asio_in_bufs: [*const f32; 4] = [std::ptr::null(); 4];
+    let mut with_input = false;
     for info in infos.iter_mut() {
-        if info.is_input != 0 || info.channel_num < 0 || info.channel_num > 1 {
-            return ASE_INVALID_PARAMETER; // we advertise outputs 0/1 only
+        if info.channel_num < 0 || info.channel_num > 1 {
+            return ASE_INVALID_PARAMETER; // channels 0/1 per direction only
         }
+        if info.is_input != 0 && !input_ok {
+            return ASE_INVALID_PARAMETER;
+        }
+        let table = if info.is_input != 0 {
+            with_input = true;
+            &mut asio_in_bufs
+        } else {
+            &mut asio_bufs
+        };
         for (half, slot) in info.buffers.iter_mut().enumerate() {
             let mut buf = vec![0f32; buffer_size as usize].into_boxed_slice();
             *slot = buf.as_mut_ptr() as *mut c_void;
-            asio_bufs[info.channel_num as usize * 2 + half] = buf.as_ptr();
+            table[info.channel_num as usize * 2 + half] = buf.as_ptr();
             storage.push(buf);
         }
     }
-    // Host may open a single channel; feed the other side silence.
+    // Host may open a single output channel; feed the other side silence.
+    // (Missing input channels stay null — the render loop skips them.)
     for pair in [0usize, 2] {
         if asio_bufs[pair].is_null() {
             for half in 0..2 {
@@ -614,6 +652,9 @@ unsafe extern "system" fn drv_create_buffers(
     *eng = Some(Engine {
         storage: Arc::new(storage),
         asio_bufs,
+        asio_in_bufs,
+        with_input,
+        input_state: Arc::new(AtomicI32::new(0)),
         buffer_size,
         buffer_switch: SendFnPtr(cbs.buffer_switch),
         running: Arc::new(AtomicBool::new(false)),
@@ -642,21 +683,34 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     // Placeholder panel (M4 replaces this with real settings UI). Called on
     // the host's UI thread; blocking modal is fine here.
     let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
-    let (buffer, underruns) = {
+    let (buffer, underruns, input_live) = {
         let eng = engine_of(&*this);
         (
             eng.as_ref()
                 .map_or("not created".to_string(), |e| format!("{} samples", e.buffer_size)),
             eng.as_ref().map_or(0, |e| e.underruns.load(Ordering::Acquire)),
+            eng.as_ref().map_or(0, |e| e.input_state.load(Ordering::Acquire)),
         )
+    };
+    let input = match (INPUT_AVAILABLE.load(Ordering::Acquire), input_live) {
+        (1, 1) => "capturing (default mic)".to_string(),
+        (1, s) if s < 0 => format!("open failed, HRESULT {:#010X}", s as u32),
+        (1, _) => "available (not opened by host)".to_string(),
+        (s, _) if s < 0 => format!(
+            "unavailable (HRESULT {:#010X}) — mic can't run at the output \
+             rate; set it to the same rate in mmsys.cpl",
+            s as u32
+        ),
+        _ => "unavailable".to_string(),
     };
     let mode = match MODE_RESOLVED.load(Ordering::Acquire) as u8 {
         wasapi::MODE_EXCLUSIVE => "WASAPI exclusive (event-driven)",
         _ => "WASAPI shared (IAudioClient3)",
     };
     let text = format!(
-        "RustASIO v0.1 (milestone 3b)\n\nMode: {mode}\n\
-         Sample rate: {rate} Hz\nBuffer: {buffer}\nDevice timeouts: {underruns}\n\n\
+        "RustASIO v0.1 (milestone 3c)\n\nMode: {mode}\n\
+         Sample rate: {rate} Hz\nBuffer: {buffer}\nInput: {input}\n\
+         Device timeouts: {underruns}\n\n\
          Mode config: %USERPROFILE%\\RustASIO.toml (mode = \"auto\" | \
          \"exclusive\" | \"shared\").\nSettings UI arrives in a later milestone."
     );

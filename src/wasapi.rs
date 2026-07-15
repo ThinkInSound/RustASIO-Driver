@@ -48,6 +48,12 @@ const IID_IAUDIO_RENDER_CLIENT: GUID = GUID {
     data3: 0x4483,
     data4: [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2],
 };
+const IID_IAUDIO_CAPTURE_CLIENT: GUID = GUID {
+    data1: 0xC8ADBD64,
+    data2: 0xE71E,
+    data3: 0x48A0,
+    data4: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17],
+};
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID {
     data1: 0x00000003,
     data2: 0x0000,
@@ -64,6 +70,7 @@ const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID {
 const E_DRIVER: HRESULT = 0x80004005u32 as i32; // generic failure marker
 const CLSCTX_ALL: u32 = 0x17;
 const E_RENDER: i32 = 0; // eRender
+const E_CAPTURE: i32 = 1; // eCapture
 const E_CONSOLE: i32 = 0; // eConsole role
 const AUDCLNT_SHAREMODE_SHARED: i32 = 0;
 const AUDCLNT_SHAREMODE_EXCLUSIVE: i32 = 1;
@@ -222,6 +229,21 @@ struct IAudioRenderClientVtbl {
     iunk: IUnknownPrefix,
     GetBuffer: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u8) -> HRESULT,
     ReleaseBuffer: unsafe extern "system" fn(*mut c_void, u32, u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct IAudioCaptureClientVtbl {
+    iunk: IUnknownPrefix,
+    GetBuffer: unsafe extern "system" fn(
+        *mut c_void,
+        *mut *mut u8,
+        *mut u32,
+        *mut u32,
+        *mut u64,
+        *mut u64,
+    ) -> HRESULT,
+    ReleaseBuffer: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    GetNextPacketSize: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
 }
 
 unsafe fn release(obj: *mut c_void) {
@@ -476,6 +498,229 @@ unsafe fn open_exclusive_on(device: *mut c_void) -> Result<Session, HRESULT> {
     finish_session(client, None, wfx.channels, rate, fmt, MODE_EXCLUSIVE)
 }
 
+// ── capture side ──────────────────────────────────────────────────────────────
+
+struct CaptureSession {
+    client: *mut c_void,
+    capture: *mut c_void,
+    channels: u16,
+    fmt: SampleFmt,
+}
+
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        unsafe {
+            com_call!(self.client, IAudioClient3Vtbl, Stop);
+            release(self.capture);
+            release(self.client);
+        }
+    }
+}
+
+/// Open the default mic at the render rate and start it. Shared mode when
+/// the mic's mix rate already matches; otherwise exclusive at the render
+/// rate rescues a mismatched Windows setting (e.g. 44.1 kHz mic vs 48 kHz
+/// out — the clock-mismatch that sank FlexASIO full duplex). Timer-driven:
+/// the render loop drains packets on its own schedule; same codec = same
+/// physical clock, so there is no drift to manage.
+unsafe fn open_capture(render_rate: u32) -> Result<CaptureSession, HRESULT> {
+    let mut enumerator: *mut c_void = std::ptr::null_mut();
+    let hr = CoCreateInstance(
+        &CLSID_MM_DEVICE_ENUMERATOR,
+        std::ptr::null_mut(),
+        CLSCTX_ALL,
+        &IID_IMM_DEVICE_ENUMERATOR,
+        &mut enumerator,
+    );
+    if hr < 0 {
+        return Err(hr);
+    }
+    let mut device: *mut c_void = std::ptr::null_mut();
+    let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, GetDefaultAudioEndpoint,
+        E_CAPTURE, E_CONSOLE, &mut device);
+    release(enumerator);
+    if hr < 0 {
+        return Err(hr);
+    }
+    let result = open_capture_on(device, render_rate);
+    release(device);
+    result
+}
+
+unsafe fn open_capture_on(device: *mut c_void, render_rate: u32) -> Result<CaptureSession, HRESULT> {
+    let client = activate_client(device)?;
+
+    let mut mixfmt: *mut WaveFormatEx = std::ptr::null_mut();
+    let hr = com_call!(client, IAudioClient3Vtbl, GetMixFormat, &mut mixfmt);
+    if hr < 0 {
+        release(client);
+        return Err(hr);
+    }
+    let mix = *mixfmt;
+    CoTaskMemFree(mixfmt as *const c_void);
+
+    // ~100 ms endpoint buffer: the render loop drains continuously, the
+    // slack only absorbs scheduling jitter and adds no steady-state latency.
+    const CAP_BUF_100NS: i64 = 1_000_000;
+
+    let (client, channels, fmt) = if mix.samples_per_sec == render_rate {
+        // Shared, adopting the mix format (float32 expected).
+        let is_float = mix.format_tag == WAVE_FORMAT_IEEE_FLOAT
+            || (mix.format_tag == WAVE_FORMAT_EXTENSIBLE
+                && crate::guid_eq(&mix.sub_format, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)
+                && mix.bits_per_sample == 32);
+        if !is_float {
+            release(client);
+            return Err(E_DRIVER);
+        }
+        let hr = com_call!(client, IAudioClient3Vtbl, Initialize,
+            AUDCLNT_SHAREMODE_SHARED, 0u32, CAP_BUF_100NS, 0i64,
+            &mix as *const WaveFormatEx, std::ptr::null());
+        if hr < 0 {
+            release(client);
+            return Err(hr);
+        }
+        (client, mix.channels, SampleFmt::F32)
+    } else {
+        // Mix rate mismatched — exclusive at the render rate bypasses it.
+        let mut chosen: Option<(SampleFmt, WaveFormatEx)> = None;
+        for fmt in [SampleFmt::F32, SampleFmt::I24In32, SampleFmt::I16] {
+            let wfx = make_format(render_rate, fmt);
+            let hr = com_call!(client, IAudioClient3Vtbl, IsFormatSupported,
+                AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx as *const WaveFormatEx,
+                std::ptr::null_mut());
+            if hr == 0 {
+                chosen = Some((fmt, wfx));
+                break;
+            }
+        }
+        let Some((fmt, wfx)) = chosen else {
+            release(client);
+            return Err(E_DRIVER);
+        };
+        let hr = com_call!(client, IAudioClient3Vtbl, Initialize,
+            AUDCLNT_SHAREMODE_EXCLUSIVE, 0u32, CAP_BUF_100NS, 0i64,
+            &wfx as *const WaveFormatEx, std::ptr::null());
+        if hr < 0 {
+            release(client);
+            return Err(hr);
+        }
+        (client, wfx.channels, fmt)
+    };
+
+    let mut capture: *mut c_void = std::ptr::null_mut();
+    let hr = com_call!(client, IAudioClient3Vtbl, GetService,
+        &IID_IAUDIO_CAPTURE_CLIENT, &mut capture);
+    if hr < 0 {
+        release(client);
+        return Err(hr);
+    }
+    let hr = com_call!(client, IAudioClient3Vtbl, Start);
+    if hr < 0 {
+        release(capture);
+        release(client);
+        return Err(hr);
+    }
+    Ok(CaptureSession { client, capture, channels, fmt })
+}
+
+/// Fixed-size stereo FIFO between capture packets and ASIO buffers.
+/// Single-threaded (render loop only) — no locks needed.
+struct Ring {
+    l: Vec<f32>,
+    r: Vec<f32>,
+    head: usize,
+    len: usize,
+}
+
+impl Ring {
+    fn new(capacity: usize) -> Self {
+        Ring { l: vec![0.0; capacity], r: vec![0.0; capacity], head: 0, len: 0 }
+    }
+    fn push(&mut self, l: f32, r: f32) {
+        let cap = self.l.len();
+        if self.len == cap {
+            self.head = (self.head + 1) % cap; // overwrite oldest on overflow
+            self.len -= 1;
+        }
+        let tail = (self.head + self.len) % cap;
+        self.l[tail] = l;
+        self.r[tail] = r;
+        self.len += 1;
+    }
+    fn pop(&mut self) -> Option<(f32, f32)> {
+        if self.len == 0 {
+            return None;
+        }
+        let v = (self.l[self.head], self.r[self.head]);
+        self.head = (self.head + 1) % self.l.len();
+        self.len -= 1;
+        Some(v)
+    }
+}
+
+/// Move every pending capture packet into the ring, converting to f32.
+unsafe fn drain_capture(cap: &CaptureSession, ring: &mut Ring) {
+    let ch = cap.channels as usize;
+    loop {
+        let mut packet = 0u32;
+        if com_call!(cap.capture, IAudioCaptureClientVtbl, GetNextPacketSize, &mut packet) < 0
+            || packet == 0
+        {
+            return;
+        }
+        let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
+        let (mut dev_pos, mut qpc_pos) = (0u64, 0u64);
+        if com_call!(cap.capture, IAudioCaptureClientVtbl, GetBuffer,
+            &mut data, &mut frames, &mut flags, &mut dev_pos, &mut qpc_pos) < 0
+        {
+            return;
+        }
+        const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
+        let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT != 0;
+        for i in 0..frames as usize {
+            let (l, r) = if silent {
+                (0.0, 0.0)
+            } else {
+                match cap.fmt {
+                    SampleFmt::F32 => {
+                        let s = data as *const f32;
+                        let l = *s.add(i * ch);
+                        (l, if ch > 1 { *s.add(i * ch + 1) } else { l })
+                    }
+                    SampleFmt::I24In32 => {
+                        let s = data as *const i32;
+                        let c = |v: i32| (v >> 8) as f32 / 8_388_607.0;
+                        let l = c(*s.add(i * ch));
+                        (l, if ch > 1 { c(*s.add(i * ch + 1)) } else { l })
+                    }
+                    SampleFmt::I16 => {
+                        let s = data as *const i16;
+                        let c = |v: i16| v as f32 / 32_767.0;
+                        let l = c(*s.add(i * ch));
+                        (l, if ch > 1 { c(*s.add(i * ch + 1)) } else { l })
+                    }
+                }
+            };
+            ring.push(l, r);
+        }
+        com_call!(cap.capture, IAudioCaptureClientVtbl, ReleaseBuffer, frames);
+    }
+}
+
+/// Discovery for getChannels(): can the mic run at the render rate?
+pub fn probe_input(render_rate: u32) -> Result<(), HRESULT> {
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
+        let owns_com = hr == 0;
+        let result = open_capture(render_rate).map(|_| ());
+        if owns_com {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
 /// Open by requested mode; MODE_AUTO tries exclusive first.
 unsafe fn open_mode(mode: u8, want_period: Option<u32>) -> Result<Session, HRESULT> {
     match mode {
@@ -522,6 +767,11 @@ pub struct RenderParams {
     pub buffer_switch: unsafe extern "system" fn(i32, i32),
     /// (left half0, left half1, right half0, right half1) raw ASIO buffers
     pub asio_bufs: [*const f32; 4],
+    /// same layout for input channels; null pointers when host opened none
+    pub asio_in_bufs: [*const f32; 4],
+    pub with_input: bool,
+    /// 0 = off, 1 = capturing, negative = capture open HRESULT
+    pub input_state: Arc<AtomicI32>,
     pub frames: u32,
     pub mode: u8,
     /// keeps the ASIO buffer memory alive as long as this thread can run
@@ -638,6 +888,24 @@ pub fn run_render(p: RenderParams) {
                 session.total_frames, 0);
         }
 
+        // Capture is best-effort: failure downgrades to silent inputs and is
+        // reported via input_state, never blocks the output path.
+        let mut ring = Ring::new(8 * p.frames.max(64) as usize);
+        let capture = if p.with_input {
+            match open_capture(session.rate) {
+                Ok(c) => {
+                    p.input_state.store(1, Ordering::Release);
+                    Some(c)
+                }
+                Err(hr) => {
+                    p.input_state.store(hr.min(-1), Ordering::Release);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let hr = com_call!(session.client, IAudioClient3Vtbl, Start);
         if hr < 0 {
             drop(session);
@@ -677,7 +945,22 @@ pub fn run_render(p: RenderParams) {
                 if !p.running.load(Ordering::Acquire) {
                     break;
                 }
-                // Host fills the ASIO half-buffers during this call.
+                // Feed the ASIO input half before handing it to the host.
+                if let Some(cap) = &capture {
+                    drain_capture(cap, &mut ring);
+                    let in_l = p.asio_in_bufs[index as usize] as *mut f32;
+                    let in_r = p.asio_in_bufs[2 + index as usize] as *mut f32;
+                    for i in 0..frames {
+                        let (l, r) = ring.pop().unwrap_or((0.0, 0.0));
+                        if !in_l.is_null() {
+                            *in_l.add(i) = l;
+                        }
+                        if !in_r.is_null() {
+                            *in_r.add(i) = r;
+                        }
+                    }
+                }
+                // Host reads inputs and fills outputs during this call.
                 (p.buffer_switch)(index, 1);
 
                 let mut data: *mut u8 = std::ptr::null_mut();
