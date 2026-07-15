@@ -693,10 +693,25 @@ unsafe extern "system" fn drv_dispose_buffers(this: *mut Driver) -> AsioError {
     ASE_OK
 }
 
+/// True while the panel MessageBox is up — its owner hwnd is null, so the
+/// host's Hardware Setup button stays clickable and would stack boxes.
+static PANEL_OPEN: AtomicBool = AtomicBool::new(false);
+
 unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_TOPMOST,
+        FindWindowW, MessageBoxW, SetForegroundWindow, MB_ICONINFORMATION, MB_OK, MB_TOPMOST,
     };
+    if PANEL_OPEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // Already open — surface the existing box instead of stacking one.
+        let hwnd = FindWindowW(std::ptr::null(), wide("RustASIO").as_ptr());
+        if !hwnd.is_null() {
+            SetForegroundWindow(hwnd);
+        }
+        return ASE_OK;
+    }
     // Placeholder panel (M4 replaces this with real settings UI). Called on
     // the host's UI thread; blocking modal is fine here.
     let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
@@ -741,6 +756,7 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
         wide("RustASIO").as_ptr(),
         MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
     );
+    PANEL_OPEN.store(false, Ordering::Release);
     ASE_OK
 }
 
