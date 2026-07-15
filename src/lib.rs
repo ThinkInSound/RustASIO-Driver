@@ -771,13 +771,20 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
          buffer = <frames> (snapped to 1/2/4 x period; applies on next \
          driver reload)\nSettings dialog arrives later in M4."
     );
-    MessageBoxW(
-        std::ptr::null_mut(),
-        wide(&text).as_ptr(),
-        wide("RustASIO").as_ptr(),
-        MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
-    );
-    PANEL_OPEN.store(false, Ordering::Release);
+    // Own thread: a modal box on the host's UI thread freezes the DAW window
+    // until dismissed (seen in Ableton). State was snapshotted above, so the
+    // thread carries only an owned String — never the driver pointer.
+    // DllCanUnloadNow reports busy while PANEL_OPEN so the DLL can't unload
+    // beneath the box.
+    std::thread::spawn(move || {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(&text).as_ptr(),
+            wide("RustASIO").as_ptr(),
+            MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+        );
+        PANEL_OPEN.store(false, Ordering::Release);
+    });
     ASE_OK
 }
 
@@ -892,7 +899,12 @@ pub unsafe extern "system" fn DllGetClassObject(
 
 #[no_mangle]
 pub unsafe extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if OBJECT_COUNT.load(Ordering::Acquire) == 0 && LOCK_COUNT.load(Ordering::Acquire) == 0 {
+    // PANEL_OPEN: the panel thread runs code in this DLL — unloading while
+    // its MessageBox is up would rip the code out from under it.
+    if OBJECT_COUNT.load(Ordering::Acquire) == 0
+        && LOCK_COUNT.load(Ordering::Acquire) == 0
+        && !PANEL_OPEN.load(Ordering::Acquire)
+    {
         S_OK
     } else {
         S_FALSE
