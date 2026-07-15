@@ -1,4 +1,5 @@
-//! Minimal hand-rolled WASAPI layer (shared mode via IAudioClient3).
+//! Minimal hand-rolled WASAPI layer: shared (IAudioClient3) and exclusive
+//! (IAudioClient) modes, event-driven, zero intermediate buffering.
 //!
 //! windows-sys deliberately ships no COM interface vtables, so the four
 //! interfaces used here are declared manually — same discipline as the
@@ -53,16 +54,39 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID {
     data3: 0x0010,
     data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
 };
+const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID {
+    data1: 0x00000001,
+    data2: 0x0000,
+    data3: 0x0010,
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+};
 
 const E_DRIVER: HRESULT = 0x80004005u32 as i32; // generic failure marker
 const CLSCTX_ALL: u32 = 0x17;
 const E_RENDER: i32 = 0; // eRender
 const E_CONSOLE: i32 = 0; // eConsole role
+const AUDCLNT_SHAREMODE_SHARED: i32 = 0;
+const AUDCLNT_SHAREMODE_EXCLUSIVE: i32 = 1;
 const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
+const AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED: HRESULT = 0x88890019u32 as i32;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
+pub const MODE_SHARED: u8 = 0;
+pub const MODE_EXCLUSIVE: u8 = 1;
+pub const MODE_AUTO: u8 = 2;
+
+/// On-device sample layout the stream was opened with. The ASIO side is
+/// always Float32; the render loop converts on the way out.
+#[derive(Clone, Copy, PartialEq)]
+pub enum SampleFmt {
+    F32,
+    I24In32, // 24 valid bits, 32-bit container, left-justified
+    I16,
+}
+
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct WaveFormatEx {
     format_tag: u16,
     channels: u16,
@@ -75,6 +99,28 @@ struct WaveFormatEx {
     samples: u16,
     channel_mask: u32,
     sub_format: GUID,
+}
+
+fn make_format(rate: u32, fmt: SampleFmt) -> WaveFormatEx {
+    let (bits, valid, sub) = match fmt {
+        SampleFmt::F32 => (32u16, 32u16, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT),
+        SampleFmt::I24In32 => (32, 24, KSDATAFORMAT_SUBTYPE_PCM),
+        SampleFmt::I16 => (16, 16, KSDATAFORMAT_SUBTYPE_PCM),
+    };
+    let channels = 2u16;
+    let block_align = channels * bits / 8;
+    WaveFormatEx {
+        format_tag: WAVE_FORMAT_EXTENSIBLE,
+        channels,
+        samples_per_sec: rate,
+        avg_bytes_per_sec: rate * block_align as u32,
+        block_align,
+        bits_per_sample: bits,
+        cb_size: 22,
+        samples: valid,
+        channel_mask: 0x3, // front left | front right
+        sub_format: sub,
+    }
 }
 
 // ── interface vtables (slot order is ABI) ─────────────────────────────────────
@@ -125,13 +171,26 @@ struct IMMDeviceVtbl {
 #[repr(C)]
 struct IAudioClient3Vtbl {
     iunk: IUnknownPrefix,
-    Initialize: Unused,
+    Initialize: unsafe extern "system" fn(
+        *mut c_void,
+        i32,
+        u32,
+        i64,
+        i64,
+        *const WaveFormatEx,
+        *const GUID,
+    ) -> HRESULT,
     GetBufferSize: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
     GetStreamLatency: Unused,
     GetCurrentPadding: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
-    IsFormatSupported: Unused,
+    IsFormatSupported: unsafe extern "system" fn(
+        *mut c_void,
+        i32,
+        *const WaveFormatEx,
+        *mut *mut WaveFormatEx,
+    ) -> HRESULT,
     GetMixFormat: unsafe extern "system" fn(*mut c_void, *mut *mut WaveFormatEx) -> HRESULT,
-    GetDevicePeriod: Unused,
+    GetDevicePeriod: unsafe extern "system" fn(*mut c_void, *mut i64, *mut i64) -> HRESULT,
     Start: unsafe extern "system" fn(*mut c_void) -> HRESULT,
     Stop: unsafe extern "system" fn(*mut c_void) -> HRESULT,
     Reset: Unused,
@@ -178,10 +237,14 @@ struct Session {
     client: *mut c_void,
     render: *mut c_void,
     event: HANDLE,
+    /// frames per GetBuffer/ReleaseBuffer cycle (== ASIO buffer size)
+    frames: u32,
+    /// endpoint buffer total, for shared-mode padding math (== frames in exclusive)
     total_frames: u32,
-    period_frames: u32,
     channels: u16,
     rate: u32,
+    fmt: SampleFmt,
+    mode: u8,
 }
 
 impl Drop for Session {
@@ -196,9 +259,7 @@ impl Drop for Session {
     }
 }
 
-/// Open the default render endpoint in shared mode at the device's minimum
-/// IAudioClient3 engine period. Returns the failing HRESULT on error.
-unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
+unsafe fn default_render_device() -> Result<*mut c_void, HRESULT> {
     let mut enumerator: *mut c_void = std::ptr::null_mut();
     let hr = CoCreateInstance(
         &CLSID_MM_DEVICE_ENUMERATOR,
@@ -210,22 +271,83 @@ unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
     if hr < 0 {
         return Err(hr);
     }
-
     let mut device: *mut c_void = std::ptr::null_mut();
     let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, GetDefaultAudioEndpoint,
         E_RENDER, E_CONSOLE, &mut device);
     release(enumerator);
     if hr < 0 {
-        return Err(hr);
+        Err(hr)
+    } else {
+        Ok(device)
     }
+}
 
+unsafe fn activate_client(device: *mut c_void) -> Result<*mut c_void, HRESULT> {
     let mut client: *mut c_void = std::ptr::null_mut();
     let hr = com_call!(device, IMMDeviceVtbl, Activate,
         &IID_IAUDIO_CLIENT3, CLSCTX_ALL, std::ptr::null_mut(), &mut client);
-    release(device);
     if hr < 0 {
+        Err(hr)
+    } else {
+        Ok(client)
+    }
+}
+
+/// Attach event + render client and read the endpoint buffer size —
+/// common tail for both modes.
+unsafe fn finish_session(
+    client: *mut c_void,
+    frames_hint: Option<u32>,
+    channels: u16,
+    rate: u32,
+    fmt: SampleFmt,
+    mode: u8,
+) -> Result<Session, HRESULT> {
+    let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+    if event.is_null() {
+        release(client);
+        return Err(E_DRIVER);
+    }
+    let hr = com_call!(client, IAudioClient3Vtbl, SetEventHandle, event);
+    if hr < 0 {
+        CloseHandle(event);
+        release(client);
         return Err(hr);
     }
+    let mut total = 0u32;
+    let hr = com_call!(client, IAudioClient3Vtbl, GetBufferSize, &mut total);
+    if hr < 0 {
+        CloseHandle(event);
+        release(client);
+        return Err(hr);
+    }
+    let mut render: *mut c_void = std::ptr::null_mut();
+    let hr = com_call!(client, IAudioClient3Vtbl, GetService,
+        &IID_IAUDIO_RENDER_CLIENT, &mut render);
+    if hr < 0 {
+        CloseHandle(event);
+        release(client);
+        return Err(hr);
+    }
+    Ok(Session {
+        client,
+        render,
+        event,
+        frames: frames_hint.unwrap_or(total),
+        total_frames: total,
+        channels,
+        rate,
+        fmt,
+        mode,
+    })
+}
+
+/// Shared mode at the IAudioClient3 engine period (pinned when legal).
+unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
+    let device = default_render_device()?;
+    let client = activate_client(device);
+    release(device);
+    let client = client?;
 
     let mut fmt: *mut WaveFormatEx = std::ptr::null_mut();
     let hr = com_call!(client, IAudioClient3Vtbl, GetMixFormat, &mut fmt);
@@ -252,7 +374,6 @@ unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
         release(client);
         return Err(hr);
     }
-    // Honor a caller-pinned period when it is still legal, else the minimum.
     let period = match want_period {
         Some(p) if p >= min && p <= max && fund != 0 && (p - min) % fund == 0 => p,
         _ => min,
@@ -268,62 +389,119 @@ unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
         release(client);
         return Err(hr);
     }
+    finish_session(client, Some(period), channels, rate, SampleFmt::F32, MODE_SHARED)
+}
 
-    let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
-    if event.is_null() {
-        release(client);
-        return Err(E_DRIVER);
-    }
-    let hr = com_call!(client, IAudioClient3Vtbl, SetEventHandle, event);
+/// Exclusive mode at the device minimum period, event-driven. Handles the
+/// BUFFER_SIZE_NOT_ALIGNED dance (fresh IAudioClient, aligned period).
+unsafe fn open_exclusive() -> Result<Session, HRESULT> {
+    let device = default_render_device()?;
+    let result = open_exclusive_on(device);
+    release(device);
+    result
+}
+
+unsafe fn open_exclusive_on(device: *mut c_void) -> Result<Session, HRESULT> {
+    let client = activate_client(device)?;
+
+    // Device rate comes from the mix format; exclusive must match it or the
+    // hardware default — mix rate is the safe answer.
+    let mut mixfmt: *mut WaveFormatEx = std::ptr::null_mut();
+    let hr = com_call!(client, IAudioClient3Vtbl, GetMixFormat, &mut mixfmt);
     if hr < 0 {
-        CloseHandle(event);
+        release(client);
+        return Err(hr);
+    }
+    let rate = (*mixfmt).samples_per_sec;
+    CoTaskMemFree(mixfmt as *const c_void);
+
+    // First device format the endpoint accepts wins, best quality first.
+    let mut chosen: Option<(SampleFmt, WaveFormatEx)> = None;
+    for fmt in [SampleFmt::F32, SampleFmt::I24In32, SampleFmt::I16] {
+        let wfx = make_format(rate, fmt);
+        let hr = com_call!(client, IAudioClient3Vtbl, IsFormatSupported,
+            AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx as *const WaveFormatEx,
+            std::ptr::null_mut());
+        if hr == 0 {
+            chosen = Some((fmt, wfx));
+            break;
+        }
+    }
+    let Some((fmt, wfx)) = chosen else {
+        release(client);
+        return Err(E_DRIVER); // no format we can produce is accepted
+    };
+
+    let (mut def_period, mut min_period) = (0i64, 0i64);
+    let hr = com_call!(client, IAudioClient3Vtbl, GetDevicePeriod,
+        &mut def_period, &mut min_period);
+    if hr < 0 {
         release(client);
         return Err(hr);
     }
 
-    let mut total = 0u32;
-    let hr = com_call!(client, IAudioClient3Vtbl, GetBufferSize, &mut total);
+    // Max efficiency: the hardware minimum. 100 ns units → duration must be
+    // recomputed from whole frames so period and buffer agree exactly.
+    let frames = ((min_period as u64 * rate as u64 + 9_999_999) / 10_000_000).max(2) as u32;
+    let dur = (frames as u64 * 10_000_000 / rate as u64) as i64;
+
+    let hr = com_call!(client, IAudioClient3Vtbl, Initialize,
+        AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        dur, dur, &wfx as *const WaveFormatEx, std::ptr::null());
+
+    if hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+        // The client is dead after this error: read the aligned size, then
+        // Release and re-Activate a fresh instance (protocol fact).
+        let mut aligned = 0u32;
+        let hr2 = com_call!(client, IAudioClient3Vtbl, GetBufferSize, &mut aligned);
+        release(client);
+        if hr2 < 0 || aligned == 0 {
+            return Err(hr);
+        }
+        let dur = (aligned as u64 * 10_000_000 / rate as u64) as i64;
+        let client = activate_client(device)?;
+        let hr = com_call!(client, IAudioClient3Vtbl, Initialize,
+            AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            dur, dur, &wfx as *const WaveFormatEx, std::ptr::null());
+        if hr < 0 {
+            release(client);
+            return Err(hr);
+        }
+        return finish_session(client, None, wfx.channels, rate, fmt, MODE_EXCLUSIVE);
+    }
     if hr < 0 {
-        CloseHandle(event);
         release(client);
         return Err(hr);
     }
+    finish_session(client, None, wfx.channels, rate, fmt, MODE_EXCLUSIVE)
+}
 
-    let mut render: *mut c_void = std::ptr::null_mut();
-    let hr = com_call!(client, IAudioClient3Vtbl, GetService,
-        &IID_IAUDIO_RENDER_CLIENT, &mut render);
-    if hr < 0 {
-        CloseHandle(event);
-        release(client);
-        return Err(hr);
+/// Open by requested mode; MODE_AUTO tries exclusive first.
+unsafe fn open_mode(mode: u8, want_period: Option<u32>) -> Result<Session, HRESULT> {
+    match mode {
+        MODE_EXCLUSIVE => open_exclusive(),
+        MODE_SHARED => open_shared(want_period),
+        _ => open_exclusive().or_else(|_| open_shared(want_period)),
     }
-
-    Ok(Session {
-        client,
-        render,
-        event,
-        total_frames: total,
-        period_frames: period,
-        channels,
-        rate,
-    })
 }
 
 pub struct DeviceInfo {
     pub rate: u32,
     pub period_frames: u32,
+    pub resolved_mode: u8,
 }
 
-/// Cheap discovery for init()/getBufferSize(): what rate and period would a
-/// stream get right now? Runs on the host thread; COM may already be up.
-pub fn probe() -> Result<DeviceInfo, HRESULT> {
+/// Discovery for init()/getBufferSize(): opens a stream the same way start()
+/// will (exclusive included — that's the only way to learn the aligned buffer
+/// size), then releases everything immediately.
+pub fn probe(mode: u8) -> Result<DeviceInfo, HRESULT> {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
-        // S_OK/S_FALSE/RPC_E_CHANGED_MODE all mean COM is usable here.
-        let owns_com = hr == 0; // S_OK means we should balance with CoUninitialize
-        let result = open_shared(None).map(|s| DeviceInfo {
+        let owns_com = hr == 0; // S_OK means we balance with CoUninitialize
+        let result = open_mode(mode, None).map(|s| DeviceInfo {
             rate: s.rate,
-            period_frames: s.period_frames,
+            period_frames: s.frames,
+            resolved_mode: s.mode,
         });
         if owns_com {
             CoUninitialize();
@@ -345,6 +523,7 @@ pub struct RenderParams {
     /// (left half0, left half1, right half0, right half1) raw ASIO buffers
     pub asio_bufs: [*const f32; 4],
     pub frames: u32,
+    pub mode: u8,
     /// keeps the ASIO buffer memory alive as long as this thread can run
     pub storage_keepalive: Arc<Vec<Box<[f32]>>>,
 }
@@ -368,63 +547,107 @@ fn enable_pro_audio_scheduling() {
     }
 }
 
+/// Interleave + convert one ASIO half-buffer pair into the endpoint buffer.
+/// Monomorphic loops, no allocation — real-time safe.
+unsafe fn write_frames(
+    dst: *mut u8,
+    left: *const f32,
+    right: *const f32,
+    frames: usize,
+    ch: usize,
+    fmt: SampleFmt,
+) {
+    match fmt {
+        SampleFmt::F32 => {
+            let dst = dst as *mut f32;
+            for i in 0..frames {
+                *dst.add(i * ch) = *left.add(i);
+                *dst.add(i * ch + 1) = *right.add(i);
+                for extra in 2..ch {
+                    *dst.add(i * ch + extra) = 0.0;
+                }
+            }
+        }
+        SampleFmt::I24In32 => {
+            let dst = dst as *mut i32;
+            for i in 0..frames {
+                let l = (*left.add(i)).clamp(-1.0, 1.0);
+                let r = (*right.add(i)).clamp(-1.0, 1.0);
+                *dst.add(i * ch) = ((l * 8_388_607.0) as i32) << 8;
+                *dst.add(i * ch + 1) = ((r * 8_388_607.0) as i32) << 8;
+                for extra in 2..ch {
+                    *dst.add(i * ch + extra) = 0;
+                }
+            }
+        }
+        SampleFmt::I16 => {
+            let dst = dst as *mut i16;
+            for i in 0..frames {
+                let l = (*left.add(i)).clamp(-1.0, 1.0);
+                let r = (*right.add(i)).clamp(-1.0, 1.0);
+                *dst.add(i * ch) = (l * 32_767.0) as i16;
+                *dst.add(i * ch + 1) = (r * 32_767.0) as i16;
+                for extra in 2..ch {
+                    *dst.add(i * ch + extra) = 0;
+                }
+            }
+        }
+    }
+}
+
 pub fn run_render(p: RenderParams) {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr >= 0;
-
-        let session = match open_shared(Some(p.frames)) {
-            Ok(s) => s,
-            Err(hr) => {
-                p.init_result.store(if hr < 0 { hr } else { E_DRIVER }, Ordering::Release);
-                p.thread_alive.store(false, Ordering::Release);
-                if owns_com {
-                    CoUninitialize();
-                }
-                return;
-            }
-        };
-        // The device may legally hand us a different period than the ASIO
-        // buffer (device changed between probe and start). M3a keeps the
-        // bridge 1:1 and refuses the mismatch instead of re-buffering.
-        if session.period_frames != p.frames || session.rate == 0 {
-            p.init_result.store(E_DRIVER, Ordering::Release);
+        let fail = |hr: HRESULT, p: &RenderParams, owns_com: bool| {
+            p.init_result.store(if hr < 0 { hr } else { E_DRIVER }, Ordering::Release);
             p.thread_alive.store(false, Ordering::Release);
-            drop(session);
             if owns_com {
                 CoUninitialize();
             }
-            return;
+        };
+
+        let session = match open_mode(p.mode, Some(p.frames)) {
+            Ok(s) => s,
+            Err(hr) => return fail(hr, &p, owns_com),
+        };
+        // The device may legally answer with a different frame count than the
+        // ASIO buffer negotiated at probe time (device or mode changed in
+        // between). The bridge is strictly 1:1 — refuse the mismatch.
+        if session.frames != p.frames || session.rate == 0 {
+            drop(session);
+            return fail(E_DRIVER, &p, owns_com);
         }
 
         enable_pro_audio_scheduling();
 
-        // Pre-fill the whole endpoint buffer with silence so playback never
-        // starts on garbage.
         let ch = session.channels as usize;
+        let bytes_per_sample = match session.fmt {
+            SampleFmt::I16 => 2,
+            _ => 4,
+        };
+
+        // Pre-fill the endpoint buffer with silence so playback never starts
+        // on garbage (exclusive event streams also need priming before Start).
         let mut data: *mut u8 = std::ptr::null_mut();
         if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
             session.total_frames, &mut data) >= 0
         {
-            std::ptr::write_bytes(data, 0, session.total_frames as usize * ch * 4);
+            std::ptr::write_bytes(data, 0, session.total_frames as usize * ch * bytes_per_sample);
             com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer,
                 session.total_frames, 0);
         }
 
         let hr = com_call!(session.client, IAudioClient3Vtbl, Start);
         if hr < 0 {
-            p.init_result.store(hr, Ordering::Release);
-            p.thread_alive.store(false, Ordering::Release);
             drop(session);
-            if owns_com {
-                CoUninitialize();
-            }
-            return;
+            return fail(hr, &p, owns_com);
         }
         p.init_result.store(1, Ordering::Release);
 
         let timeout_ms = ((4 * 1000 * p.frames as u64) / session.rate as u64).max(8) as u32;
         let frames = p.frames as usize;
+        let exclusive = session.mode == MODE_EXCLUSIVE;
         let mut index: i32 = 0;
 
         // Real-time loop: no allocation, no logging; anomalies go to atomics.
@@ -438,13 +661,19 @@ pub fn run_render(p: RenderParams) {
                 break; // wait failed outright — event handle died
             }
 
-            let mut padding = 0u32;
-            if com_call!(session.client, IAudioClient3Vtbl, GetCurrentPadding, &mut padding) < 0 {
-                break; // device invalidated (unplugged / format change)
-            }
-            let mut avail = session.total_frames.saturating_sub(padding) as usize;
+            // Exclusive event streams hand over exactly one period per event;
+            // shared streams may have room for several.
+            let mut rounds = if exclusive {
+                1usize
+            } else {
+                let mut padding = 0u32;
+                if com_call!(session.client, IAudioClient3Vtbl, GetCurrentPadding, &mut padding) < 0 {
+                    break; // device invalidated (unplugged / format change)
+                }
+                (session.total_frames.saturating_sub(padding) as usize) / frames
+            };
 
-            while avail >= frames {
+            while rounds > 0 {
                 if !p.running.load(Ordering::Acquire) {
                     break;
                 }
@@ -455,24 +684,21 @@ pub fn run_render(p: RenderParams) {
                 if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
                     p.frames, &mut data) < 0
                 {
-                    avail = 0;
                     break;
                 }
-                let dst = data as *mut f32;
-                let left = p.asio_bufs[index as usize];
-                let right = p.asio_bufs[2 + index as usize];
-                for i in 0..frames {
-                    *dst.add(i * ch) = *left.add(i);
-                    *dst.add(i * ch + 1) = *right.add(i);
-                    for extra in 2..ch {
-                        *dst.add(i * ch + extra) = 0.0;
-                    }
-                }
+                write_frames(
+                    data,
+                    p.asio_bufs[index as usize],
+                    p.asio_bufs[2 + index as usize],
+                    frames,
+                    ch,
+                    session.fmt,
+                );
                 com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer, p.frames, 0);
 
                 p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
                 index ^= 1;
-                avail -= frames;
+                rounds -= 1;
             }
         }
 

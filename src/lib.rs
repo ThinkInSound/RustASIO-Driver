@@ -259,6 +259,36 @@ static LOCK_COUNT: AtomicU32 = AtomicU32::new(0);
 static SAMPLE_RATE_BITS: AtomicU64 = AtomicU64::new(0x40E7700000000000); // 48000.0
 static PERIOD_FRAMES: AtomicU32 = AtomicU32::new(128);
 static LAST_HR: AtomicI32 = AtomicI32::new(0);
+static MODE_RESOLVED: AtomicU32 = AtomicU32::new(wasapi::MODE_SHARED as u32);
+
+/// Mode selection from %USERPROFILE%\RustASIO.toml (`mode = "exclusive"`,
+/// `"shared"`, or `"auto"`). Missing/unreadable file means auto: take the
+/// low-latency path when the device allows it, degrade gracefully when not.
+fn config_mode() -> u8 {
+    let path = std::env::var_os("USERPROFILE").map(|p| {
+        let mut p = std::path::PathBuf::from(p);
+        p.push("RustASIO.toml");
+        p
+    });
+    if let Some(path) = path {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(value) = line.strip_prefix("mode") {
+                    let value = value.trim_start_matches(['=', ' ', '\t', '"']);
+                    if value.starts_with("exclusive") {
+                        return wasapi::MODE_EXCLUSIVE;
+                    }
+                    if value.starts_with("shared") {
+                        return wasapi::MODE_SHARED;
+                    }
+                    return wasapi::MODE_AUTO;
+                }
+            }
+        }
+    }
+    wasapi::MODE_AUTO
+}
 
 fn driver_new() -> *mut Driver {
     OBJECT_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -309,12 +339,14 @@ unsafe extern "system" fn drv_release(this: *mut Driver) -> u32 {
 }
 
 unsafe extern "system" fn drv_init(_this: *mut Driver, _sys_handle: *mut c_void) -> AsioBool {
-    // Discover what a shared IAudioClient3 stream would get right now; this
+    // Discover what a stream would get right now (opening exclusive briefly
+    // when configured — the only way to learn the aligned buffer size); this
     // feeds getBufferSize/getSampleRate before any stream exists.
-    match wasapi::probe() {
+    match wasapi::probe(config_mode()) {
         Ok(info) => {
             SAMPLE_RATE_BITS.store((info.rate as f64).to_bits(), Ordering::Release);
             PERIOD_FRAMES.store(info.period_frames, Ordering::Release);
+            MODE_RESOLVED.store(info.resolved_mode as u32, Ordering::Release);
             LAST_HR.store(0, Ordering::Release);
             ASIO_TRUE
         }
@@ -365,6 +397,7 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
         buffer_switch: e.buffer_switch.0,
         asio_bufs: e.asio_bufs,
         frames: e.buffer_size as u32,
+        mode: MODE_RESOLVED.load(Ordering::Acquire) as u8,
         storage_keepalive: e.storage.clone(),
     };
     drop(eng); // don't hold the mutex through the handshake below
@@ -617,10 +650,15 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
             eng.as_ref().map_or(0, |e| e.underruns.load(Ordering::Acquire)),
         )
     };
+    let mode = match MODE_RESOLVED.load(Ordering::Acquire) as u8 {
+        wasapi::MODE_EXCLUSIVE => "WASAPI exclusive (event-driven)",
+        _ => "WASAPI shared (IAudioClient3)",
+    };
     let text = format!(
-        "RustASIO v0.1 (milestone 3a)\n\nMode: WASAPI shared (IAudioClient3)\n\
+        "RustASIO v0.1 (milestone 3b)\n\nMode: {mode}\n\
          Sample rate: {rate} Hz\nBuffer: {buffer}\nDevice timeouts: {underruns}\n\n\
-         Settings UI arrives in a later milestone."
+         Mode config: %USERPROFILE%\\RustASIO.toml (mode = \"auto\" | \
+         \"exclusive\" | \"shared\").\nSettings UI arrives in a later milestone."
     );
     MessageBoxW(
         std::ptr::null_mut(),
