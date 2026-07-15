@@ -8,7 +8,7 @@
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use windows_sys::core::GUID;
@@ -431,14 +431,17 @@ unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
 
 /// Exclusive mode at the device minimum period, event-driven. Handles the
 /// BUFFER_SIZE_NOT_ALIGNED dance (fresh IAudioClient, aligned period).
-unsafe fn open_exclusive() -> Result<Session, HRESULT> {
+unsafe fn open_exclusive(want_period: Option<u32>) -> Result<Session, HRESULT> {
     let device = default_render_device()?;
-    let result = open_exclusive_on(device);
+    let result = open_exclusive_on(device, want_period);
     release(device);
     result
 }
 
-unsafe fn open_exclusive_on(device: *mut c_void) -> Result<Session, HRESULT> {
+unsafe fn open_exclusive_on(
+    device: *mut c_void,
+    want_period: Option<u32>,
+) -> Result<Session, HRESULT> {
     let client = activate_client(device)?;
 
     // Device rate comes from the mix format; exclusive must match it or the
@@ -477,9 +480,13 @@ unsafe fn open_exclusive_on(device: *mut c_void) -> Result<Session, HRESULT> {
         return Err(hr);
     }
 
-    // Max efficiency: the hardware minimum. 100 ns units → duration must be
-    // recomputed from whole frames so period and buffer agree exactly.
-    let frames = ((min_period as u64 * rate as u64 + 9_999_999) / 10_000_000).max(2) as u32;
+    // Default: the hardware minimum for max efficiency. A caller may ask for
+    // a bigger period (throughput escalation on devices whose event pace
+    // can't keep up with their advertised minimum) — never smaller than min.
+    // 100 ns units → duration recomputed from whole frames so period and
+    // buffer agree exactly.
+    let min_frames = ((min_period as u64 * rate as u64 + 9_999_999) / 10_000_000).max(2) as u32;
+    let frames = want_period.map_or(min_frames, |w| w.max(min_frames));
     let dur = (frames as u64 * 10_000_000 / rate as u64) as i64;
 
     let hr = com_call!(client, IAudioClient3Vtbl, Initialize,
@@ -761,9 +768,9 @@ pub fn probe_input(render_rate: u32) -> Result<(), HRESULT> {
 /// Open by requested mode; MODE_AUTO tries exclusive first.
 unsafe fn open_mode(mode: u8, want_period: Option<u32>) -> Result<Session, HRESULT> {
     match mode {
-        MODE_EXCLUSIVE => open_exclusive(),
+        MODE_EXCLUSIVE => open_exclusive(want_period),
         MODE_SHARED => open_shared(want_period),
-        _ => open_exclusive().or_else(|_| open_shared(want_period)),
+        _ => open_exclusive(want_period).or_else(|_| open_shared(want_period)),
     }
 }
 
@@ -773,10 +780,18 @@ pub struct DeviceInfo {
     pub resolved_mode: u8,
 }
 
+/// Smallest device period that actually sustained realtime event pacing,
+/// discovered by the escalation ladder in run_render (0 = nothing learned).
+/// Lets the next stream open directly at the working period instead of
+/// re-suffering the choppy probation ladder. Reset on every probe — the
+/// default device may have changed.
+static PERIOD_FLOOR: AtomicU32 = AtomicU32::new(0);
+
 /// Discovery for init()/getBufferSize(): opens a stream the same way start()
 /// will (exclusive included — that's the only way to learn the aligned buffer
 /// size), then releases everything immediately.
 pub fn probe(mode: u8) -> Result<DeviceInfo, HRESULT> {
+    PERIOD_FLOOR.store(0, Ordering::Release);
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr == 0; // S_OK means we balance with CoUninitialize
@@ -950,36 +965,32 @@ pub fn run_render(p: RenderParams) {
             }
         };
 
-        let session = match open_mode(p.mode, Some(p.frames)) {
+        // Start at the learned floor when one exists and still fits the ASIO
+        // buffer geometry; otherwise at the probe period.
+        let floor = PERIOD_FLOOR.load(Ordering::Acquire);
+        let want0 = if floor > p.frames && floor <= p.asio_frames && p.asio_frames % floor == 0 {
+            floor
+        } else {
+            p.frames
+        };
+        let mut session = match open_mode(p.mode, Some(want0)) {
             Ok(s) => s,
             Err(hr) => return fail(hr, &p, owns_com),
         };
         // The device may legally answer with a different frame count than the
-        // ASIO buffer negotiated at probe time (device or mode changed in
-        // between). The bridge is strictly 1:1 — refuse the mismatch.
-        if session.frames != p.frames || session.rate == 0 {
+        // geometry negotiated at probe time (device or mode changed in
+        // between). The bridge slices the ASIO buffer into whole periods —
+        // refuse anything that doesn't divide it.
+        if session.rate == 0
+            || session.frames == 0
+            || session.frames > p.asio_frames
+            || p.asio_frames % session.frames != 0
+        {
             drop(session);
             return fail(E_DRIVER, &p, owns_com);
         }
 
         enable_pro_audio_scheduling();
-
-        let ch = session.channels as usize;
-        let bytes_per_sample = match session.fmt {
-            SampleFmt::I16 => 2,
-            _ => 4,
-        };
-
-        // Pre-fill the endpoint buffer with silence so playback never starts
-        // on garbage (exclusive event streams also need priming before Start).
-        let mut data: *mut u8 = std::ptr::null_mut();
-        if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
-            session.total_frames, &mut data) >= 0
-        {
-            std::ptr::write_bytes(data, 0, session.total_frames as usize * ch * bytes_per_sample);
-            com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer,
-                session.total_frames, 0);
-        }
 
         // Capture is best-effort: failure downgrades to silent inputs and is
         // reported via input_state, never blocks the output path.
@@ -1014,26 +1025,9 @@ pub fn run_render(p: RenderParams) {
         // boundary grind.
         let ring_hi = 4 * asio_usz;
 
-        let timeout_ms = ((4 * 1000 * p.frames as u64) / session.rate as u64).max(8) as u32;
-        let frames = p.frames as usize;
-        let exclusive = session.mode == MODE_EXCLUSIVE;
-        let mut index: i32 = 0;
-        // ASIO buffer = k engine periods: the host switches once, the device
-        // is fed k times from slices of the same half.
-        let k = (p.asio_frames / p.frames).max(1) as i32;
-        let mut sub: i32 = 0;
-        // Deferred helper wake-up: half to request after the current slice
-        // lands in the endpoint (-1 = none). See the boundary comment.
-        let mut kick: i32 = -1;
-
-        // k > 1: a synchronous switch would give the host one period to
-        // render k periods of audio (crackled at 1024 on the reference
-        // machine). Instead a helper thread runs bufferSwitch one ASIO
-        // buffer ahead: the host fills half B while the device drains A.
-        // ALL of this happens before Start(): the first host render has no
-        // deadline while the clock is stopped. Missing the very first period
-        // once permanently degraded this device to every-other-period event
-        // signaling — heard as half-speed crackle (measured 2026-07-15).
+        // Aggregation pipeline primitives outlive device reopens; once the
+        // helper exists it is the ONLY thread that calls bufferSwitch, so the
+        // host never sees a concurrent callback.
         let fill_request = Arc::new(AtomicI32::new(-1));
         let fill_done = Arc::new(AtomicI32::new(-1));
         let fill_event = Arc::new(OwnedEvent(CreateEventW(
@@ -1042,13 +1036,11 @@ pub fn run_render(p: RenderParams) {
             0,
             std::ptr::null(),
         )));
-        if k > 1 {
-            if capture.is_some() {
-                fill_asio_inputs(&p, &mut ring, 0, ring_hi);
-            }
-            (p.buffer_switch)(0, 1);
-            fill_done.store(0, Ordering::Release);
-
+        // k > 1: a synchronous switch would give the host one period to
+        // render k periods of audio (crackled at 1024 on the reference
+        // machine). The helper runs bufferSwitch one ASIO buffer ahead:
+        // the host fills half B while the device drains A.
+        if p.asio_frames > p.frames {
             let running = p.running.clone();
             let request = fill_request.clone();
             let done = fill_done.clone();
@@ -1072,23 +1064,109 @@ pub fn run_render(p: RenderParams) {
             });
         }
 
-        let hr = com_call!(session.client, IAudioClient3Vtbl, Start);
-        if hr < 0 {
-            drop(session);
-            return fail(hr, &p, owns_com);
-        }
-        p.init_result.store(1, Ordering::Release);
+        // Some devices accept a small period at Initialize but cannot signal
+        // events that fast (USB stacks batch ~10 ms): the stream then runs at
+        // a fraction of realtime — choppy, distorted playback (Focusrite,
+        // 2026-07-15). Prove throughput right after Start; while it falls
+        // short, reopen at double the period. The ASIO buffer never changes —
+        // only how many device periods feed it (k shrinks).
+        let mut first_attempt = true;
+        'attempts: loop {
+            let dev_frames = session.frames;
+            let frames = dev_frames as usize;
+            let k = (p.asio_frames / dev_frames).max(1) as i32;
+            let exclusive = session.mode == MODE_EXCLUSIVE;
+            let timeout_ms = ((4 * 1000 * dev_frames as u64) / session.rate as u64).max(8) as u32;
+            let ch = session.channels as usize;
+            let bytes_per_sample = match session.fmt {
+                SampleFmt::I16 => 2,
+                _ => 4,
+            };
+            let mut index: i32 = 0;
+            let mut sub: i32 = 0;
+            // Deferred helper wake-up: half to request after the current
+            // slice lands in the endpoint (-1 = none). See boundary comment.
+            let mut kick: i32 = -1;
 
-        // Real-time loop: no allocation, no logging; anomalies go to atomics.
-        while p.running.load(Ordering::Acquire) {
-            let wait = WaitForSingleObject(session.event, timeout_ms);
-            if wait != WAIT_OBJECT_0 {
-                if wait == WAIT_TIMEOUT {
-                    p.underruns.fetch_add(1, Ordering::AcqRel);
-                    continue; // device stalled; keep listening, stay killable
-                }
-                break; // wait failed outright — event handle died
+            // Pre-fill with silence so playback never starts on garbage.
+            let mut data: *mut u8 = std::ptr::null_mut();
+            if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
+                session.total_frames, &mut data) >= 0
+            {
+                std::ptr::write_bytes(data, 0, session.total_frames as usize * ch * bytes_per_sample);
+                com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer,
+                    session.total_frames, 0);
             }
+
+            if k > 1 {
+                // First half renders before Start(), where it has no deadline:
+                // missing the very first period once permanently degraded a
+                // device to every-other-period signaling (2026-07-15). Routed
+                // through the helper so reopens can't race a live callback.
+                if capture.is_some() {
+                    fill_asio_inputs(&p, &mut ring, 0, ring_hi);
+                }
+                fill_done.store(-1, Ordering::Release);
+                fill_request.store(0, Ordering::Release);
+                SetEvent(fill_event.0);
+                for _ in 0..500 {
+                    if fill_done.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+
+            let hr = com_call!(session.client, IAudioClient3Vtbl, Start);
+            if hr < 0 {
+                drop(session);
+                if first_attempt {
+                    return fail(hr, &p, owns_com);
+                }
+                break 'attempts; // mid-stream reopen died; counters tell why
+            }
+            first_attempt = false;
+            p.init_result.store(1, Ordering::Release);
+
+            // Probation: prove the device sustains realtime at this period.
+            let probation_ns = (4_000_000_000u64 * p.asio_frames as u64 / session.rate as u64)
+                .max(120_000_000);
+            let mut probation = true;
+            let attempt_t0 = qpc_nanos();
+            let mut attempt_frames = 0u64;
+            let mut escalate = false;
+
+            // Real-time loop: no allocation, no logging; anomalies → atomics.
+            while p.running.load(Ordering::Acquire) {
+                let wait = WaitForSingleObject(session.event, timeout_ms);
+                if probation {
+                    let elapsed = qpc_nanos().saturating_sub(attempt_t0);
+                    if elapsed >= probation_ns {
+                        // 100 = realtime; under 85 the device can't service
+                        // this period. Escalate if a legal bigger one exists.
+                        let expected = session.rate as u64 * elapsed / 1_000_000_000;
+                        let next = dev_frames * 2;
+                        if attempt_frames * 100 < expected * 85 {
+                            if exclusive && next <= p.asio_frames && p.asio_frames % next == 0 {
+                                escalate = true;
+                                break;
+                            }
+                            probation = false; // nothing left to try; counters tell
+                        } else {
+                            probation = false;
+                            if dev_frames > p.frames {
+                                PERIOD_FLOOR.store(dev_frames, Ordering::Release);
+                            }
+                        }
+                    }
+                }
+                if wait != WAIT_OBJECT_0 {
+                    if wait == WAIT_TIMEOUT {
+                        p.underruns.fetch_add(1, Ordering::AcqRel);
+                        continue; // device stalled; keep listening, stay killable
+                    }
+                    break; // wait failed outright — event handle died
+                }
 
             // Exclusive event streams hand over exactly one period per event
             // (GetCurrentPadding is meaningless there); shared streams may
@@ -1126,16 +1204,17 @@ pub fn run_render(p: RenderParams) {
                         // silence instead of a torn buffer, retry next event.
                         let mut data: *mut u8 = std::ptr::null_mut();
                         if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
-                            p.frames, &mut data) < 0
+                            dev_frames, &mut data) < 0
                         {
                             break;
                         }
                         std::ptr::write_bytes(data, 0, frames * ch * bytes_per_sample);
                         com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer,
-                            p.frames, 0);
+                            dev_frames, 0);
                         p.late_switches.fetch_add(1, Ordering::AcqRel);
                         p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
                         p.sample_qpc.store(qpc_nanos(), Ordering::Release);
+                        attempt_frames += frames as u64;
                         rounds -= 1;
                         continue;
                     }
@@ -1153,7 +1232,7 @@ pub fn run_render(p: RenderParams) {
 
                 let mut data: *mut u8 = std::ptr::null_mut();
                 if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
-                    p.frames, &mut data) < 0
+                    dev_frames, &mut data) < 0
                 {
                     break;
                 }
@@ -1166,7 +1245,7 @@ pub fn run_render(p: RenderParams) {
                     ch,
                     session.fmt,
                 );
-                com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer, p.frames, 0);
+                com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer, dev_frames, 0);
 
                 if kick >= 0 {
                     fill_request.store(kick, Ordering::Release);
@@ -1175,6 +1254,7 @@ pub fn run_render(p: RenderParams) {
                 }
                 p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
                 p.sample_qpc.store(qpc_nanos(), Ordering::Release);
+                attempt_frames += frames as u64;
                 sub += 1;
                 if sub == k {
                     sub = 0;
@@ -1182,10 +1262,33 @@ pub fn run_render(p: RenderParams) {
                 }
                 rounds -= 1;
             }
+            }
+
+            com_call!(session.client, IAudioClient3Vtbl, Stop);
+            if !escalate || !p.running.load(Ordering::Acquire) {
+                drop(session);
+                break 'attempts;
+            }
+            // Reopen at double the period; the ASIO contract is untouched.
+            let next = dev_frames * 2;
+            let want_rate = session.rate;
+            drop(session);
+            session = match open_mode(p.mode, Some(next)) {
+                Ok(s) if s.rate == want_rate
+                    && s.frames <= p.asio_frames
+                    && s.frames > 0
+                    && p.asio_frames % s.frames == 0 =>
+                {
+                    s
+                }
+                Ok(s) => {
+                    drop(s);
+                    break 'attempts; // geometry no longer bridgeable
+                }
+                Err(_) => break 'attempts, // device gone mid-stream
+            };
         }
 
-        com_call!(session.client, IAudioClient3Vtbl, Stop);
-        drop(session);
         drop(p.storage_keepalive);
         if owns_com {
             CoUninitialize();
