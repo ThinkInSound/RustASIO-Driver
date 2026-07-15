@@ -11,7 +11,9 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{HMODULE, MAX_PATH};
@@ -95,6 +97,23 @@ struct AsioChannelInfo {
 }
 
 #[repr(C)]
+struct AsioBufferInfo {
+    is_input: AsioBool,
+    channel_num: i32,
+    buffers: [*mut c_void; 2],
+}
+
+// Host-side callback table passed to createBuffers. Only bufferSwitch is
+// used by the M2 silent engine.
+#[repr(C)]
+struct AsioCallbacks {
+    buffer_switch: unsafe extern "system" fn(i32, AsioBool),
+    sample_rate_did_change: unsafe extern "system" fn(f64),
+    asio_message: unsafe extern "system" fn(i32, i32, *mut c_void, *mut f64) -> i32,
+    buffer_switch_time_info: *mut c_void,
+}
+
+#[repr(C)]
 struct AsioClockSource {
     index: i32,
     associated_channel: i32,
@@ -162,12 +181,54 @@ static VTBL: IASIOVtbl = IASIOVtbl {
     output_ready: drv_output_ready,
 };
 
+// ── silent engine (M2) ────────────────────────────────────────────────────────
+
+/// Host bufferSwitch pointer, made Send so the engine thread can own a copy.
+/// Calling it from our thread is the ASIO contract, not a hack.
+#[derive(Clone, Copy)]
+struct SendFnPtr(unsafe extern "system" fn(i32, AsioBool));
+unsafe impl Send for SendFnPtr {}
+
+/// M2 engine: owns the ASIO double-buffers and a thread that fires the
+/// host's bufferSwitch on a wall-clock schedule. No device, no sound —
+/// just enough for a host to open, run, and show its transport moving.
+struct Engine {
+    _storage: Vec<Box<[f32]>>, // backing memory for the pointers handed out
+    buffer_size: i32,
+    buffer_switch: SendFnPtr,
+    running: Arc<AtomicBool>,
+    sample_pos: Arc<AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Engine {
+    fn stop_thread(&mut self) {
+        self.running.store(false, Ordering::Release);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.stop_thread();
+    }
+}
+
 // ── driver object ─────────────────────────────────────────────────────────────
 
 #[repr(C)]
 struct Driver {
     vtbl: *const IASIOVtbl, // must stay the first field
     refs: AtomicU32,
+    engine: Mutex<Option<Engine>>,
+}
+
+/// Poison-proof lock: a panic on another thread must not turn into an
+/// unwind across the COM boundary (that aborts the host DAW).
+fn engine_of(d: &Driver) -> std::sync::MutexGuard<'_, Option<Engine>> {
+    d.engine.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 static OBJECT_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -180,6 +241,7 @@ fn driver_new() -> *mut Driver {
     Box::into_raw(Box::new(Driver {
         vtbl: &VTBL,
         refs: AtomicU32::new(1),
+        engine: Mutex::new(None),
     }))
 }
 
@@ -238,11 +300,49 @@ unsafe extern "system" fn drv_get_error_message(_this: *mut Driver, text: *mut u
     put_cstr(text, "RustASIO: audio engine not implemented yet (milestone 1)", 124);
 }
 
-unsafe extern "system" fn drv_start(_this: *mut Driver) -> AsioError {
-    ASE_NOT_PRESENT
+unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
+    let mut eng = engine_of(&*this);
+    let Some(e) = eng.as_mut() else {
+        return ASE_NOT_PRESENT; // start before createBuffers
+    };
+    if e.thread.is_some() {
+        return ASE_OK; // already running
+    }
+    e.sample_pos.store(0, Ordering::Release);
+    e.running.store(true, Ordering::Release);
+
+    let running = e.running.clone();
+    let pos = e.sample_pos.clone();
+    let switch = e.buffer_switch;
+    let frames = e.buffer_size as u64;
+    let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
+
+    e.thread = Some(std::thread::spawn(move || {
+        // Wall-clock pacing with drift correction; precision needs here are
+        // mild (silence sink). M3 replaces this with WASAPI event waits.
+        let period = Duration::from_secs_f64(frames as f64 / rate);
+        let mut index: i32 = 0;
+        let mut next = Instant::now() + period;
+        while running.load(Ordering::Acquire) {
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now; // fell behind; don't burst to catch up
+            }
+            next += period;
+            pos.fetch_add(frames, Ordering::AcqRel);
+            unsafe { (switch.0)(index, ASIO_TRUE) };
+            index ^= 1;
+        }
+    }));
+    ASE_OK
 }
 
-unsafe extern "system" fn drv_stop(_this: *mut Driver) -> AsioError {
+unsafe extern "system" fn drv_stop(this: *mut Driver) -> AsioError {
+    if let Some(e) = engine_of(&*this).as_mut() {
+        e.stop_thread();
+    }
     ASE_OK
 }
 
@@ -257,12 +357,12 @@ unsafe extern "system" fn drv_get_channels(
 }
 
 unsafe extern "system" fn drv_get_latencies(
-    _this: *mut Driver,
+    this: *mut Driver,
     input: *mut i32,
     output: *mut i32,
 ) -> AsioError {
     *input = 0;
-    *output = 128;
+    *output = engine_of(&*this).as_ref().map_or(128, |e| e.buffer_size);
     ASE_OK
 }
 
@@ -329,14 +429,19 @@ unsafe extern "system" fn drv_set_clock_source(_this: *mut Driver, index: i32) -
 }
 
 unsafe extern "system" fn drv_get_sample_position(
-    _this: *mut Driver,
+    this: *mut Driver,
     pos: *mut AsioSamples,
     stamp: *mut AsioSamples,
 ) -> AsioError {
-    (*pos).hi = 0;
-    (*pos).lo = 0;
-    (*stamp).hi = 0;
-    (*stamp).lo = 0;
+    let samples = engine_of(&*this)
+        .as_ref()
+        .map_or(0, |e| e.sample_pos.load(Ordering::Acquire));
+    let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
+    let nanos = (samples as f64 / rate * 1e9) as u64; // derived, stays consistent
+    (*pos).hi = (samples >> 32) as u32;
+    (*pos).lo = samples as u32;
+    (*stamp).hi = (nanos >> 32) as u32;
+    (*stamp).lo = nanos as u32;
     ASE_OK
 }
 
@@ -358,16 +463,49 @@ unsafe extern "system" fn drv_get_channel_info(
 }
 
 unsafe extern "system" fn drv_create_buffers(
-    _this: *mut Driver,
-    _buffer_infos: *mut c_void,
-    _num_channels: i32,
-    _buffer_size: i32,
-    _callbacks: *mut c_void,
+    this: *mut Driver,
+    buffer_infos: *mut c_void,
+    num_channels: i32,
+    buffer_size: i32,
+    callbacks: *mut c_void,
 ) -> AsioError {
-    ASE_NOT_PRESENT // no engine yet; host shows a driver error instead of hanging
+    if buffer_infos.is_null() || callbacks.is_null() {
+        return ASE_INVALID_PARAMETER;
+    }
+    if num_channels < 1 || num_channels > 2 || !(1..=8192).contains(&buffer_size) {
+        return ASE_INVALID_PARAMETER;
+    }
+    let mut eng = engine_of(&*this);
+    eng.take(); // drop any previous engine (stops its thread via Drop)
+
+    let infos =
+        std::slice::from_raw_parts_mut(buffer_infos as *mut AsioBufferInfo, num_channels as usize);
+    let mut storage = Vec::with_capacity(num_channels as usize * 2);
+    for info in infos.iter_mut() {
+        if info.is_input != 0 || info.channel_num < 0 || info.channel_num > 1 {
+            return ASE_INVALID_PARAMETER; // we advertise outputs 0/1 only
+        }
+        for half in &mut info.buffers {
+            let mut buf = vec![0f32; buffer_size as usize].into_boxed_slice();
+            *half = buf.as_mut_ptr() as *mut c_void;
+            storage.push(buf);
+        }
+    }
+
+    let cbs = &*(callbacks as *const AsioCallbacks);
+    *eng = Some(Engine {
+        _storage: storage,
+        buffer_size,
+        buffer_switch: SendFnPtr(cbs.buffer_switch),
+        running: Arc::new(AtomicBool::new(false)),
+        sample_pos: Arc::new(AtomicU64::new(0)),
+        thread: None,
+    });
+    ASE_OK
 }
 
-unsafe extern "system" fn drv_dispose_buffers(_this: *mut Driver) -> AsioError {
+unsafe extern "system" fn drv_dispose_buffers(this: *mut Driver) -> AsioError {
+    engine_of(&*this).take(); // Drop stops the thread and frees the buffers
     ASE_OK
 }
 
