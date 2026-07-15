@@ -675,7 +675,10 @@ impl Ring {
 /// Move every pending capture packet into the ring, converting to f32.
 unsafe fn drain_capture(cap: &CaptureSession, ring: &mut Ring) {
     let ch = cap.channels as usize;
-    loop {
+    // Hard iteration cap: a power-managed device can report a pending packet
+    // that GetBuffer never delivers (frames == 0) — without a bound that is
+    // an infinite spin on the render thread (seen as 200% CPU on battery).
+    for _ in 0..64 {
         let mut packet = 0u32;
         if com_call!(cap.capture, IAudioCaptureClientVtbl, GetNextPacketSize, &mut packet) < 0
             || packet == 0
@@ -687,6 +690,12 @@ unsafe fn drain_capture(cap: &CaptureSession, ring: &mut Ring) {
         if com_call!(cap.capture, IAudioCaptureClientVtbl, GetBuffer,
             &mut data, &mut frames, &mut flags, &mut dev_pos, &mut qpc_pos) < 0
         {
+            return;
+        }
+        if frames == 0 {
+            // Packet advertised but nothing delivered — consume and bail so
+            // the loop can never live-lock on a parked device.
+            com_call!(cap.capture, IAudioCaptureClientVtbl, ReleaseBuffer, 0u32);
             return;
         }
         const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
