@@ -787,11 +787,21 @@ pub struct DeviceInfo {
 /// default device may have changed.
 static PERIOD_FLOOR: AtomicU32 = AtomicU32::new(0);
 
+/// Device period of the currently running stream (0 = no stream yet).
+/// getLatencies reports from this — after escalation the probe-time period
+/// is a lie.
+pub static ACTIVE_PERIOD: AtomicU32 = AtomicU32::new(0);
+
+// Host asioMessage selectors used from the render thread (protocol facts).
+const K_ASIO_RESET_REQUEST: i32 = 3;
+const K_ASIO_LATENCIES_CHANGED: i32 = 6;
+
 /// Discovery for init()/getBufferSize(): opens a stream the same way start()
 /// will (exclusive included — that's the only way to learn the aligned buffer
 /// size), then releases everything immediately.
 pub fn probe(mode: u8) -> Result<DeviceInfo, HRESULT> {
     PERIOD_FLOOR.store(0, Ordering::Release);
+    ACTIVE_PERIOD.store(0, Ordering::Release);
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr == 0; // S_OK means we balance with CoUninitialize
@@ -819,6 +829,9 @@ pub struct RenderParams {
     pub init_result: Arc<AtomicI32>,
     pub underruns: Arc<AtomicU64>,
     pub buffer_switch: unsafe extern "system" fn(i32, i32),
+    /// host asioMessage — reset request on device loss, latency-changed
+    /// after period escalation
+    pub asio_message: unsafe extern "system" fn(i32, i32, *mut c_void, *mut f64) -> i32,
     /// (left half0, left half1, right half0, right half1) raw ASIO buffers
     pub asio_bufs: [*const f32; 4],
     /// same layout for input channels; null pointers when host opened none
@@ -1127,6 +1140,7 @@ pub fn run_render(p: RenderParams) {
             }
             first_attempt = false;
             p.init_result.store(1, Ordering::Release);
+            ACTIVE_PERIOD.store(dev_frames, Ordering::Release);
 
             // Probation: prove the device sustains realtime at this period.
             let probation_ns = (4_000_000_000u64 * p.asio_frames as u64 / session.rate as u64)
@@ -1135,6 +1149,7 @@ pub fn run_render(p: RenderParams) {
             let attempt_t0 = qpc_nanos();
             let mut attempt_frames = 0u64;
             let mut escalate = false;
+            let mut dead = false;
 
             // Real-time loop: no allocation, no logging; anomalies → atomics.
             while p.running.load(Ordering::Acquire) {
@@ -1156,6 +1171,14 @@ pub fn run_render(p: RenderParams) {
                             probation = false;
                             if dev_frames > p.frames {
                                 PERIOD_FLOOR.store(dev_frames, Ordering::Release);
+                                // The escalated period changed real latency;
+                                // tell the host to re-read getLatencies.
+                                (p.asio_message)(
+                                    K_ASIO_LATENCIES_CHANGED,
+                                    0,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                );
                             }
                         }
                     }
@@ -1163,7 +1186,16 @@ pub fn run_render(p: RenderParams) {
                 if wait != WAIT_OBJECT_0 {
                     if wait == WAIT_TIMEOUT {
                         p.underruns.fetch_add(1, Ordering::AcqRel);
-                        continue; // device stalled; keep listening, stay killable
+                        // A stall can be a yanked cable: probe the client —
+                        // it answers AUDCLNT_E_DEVICE_INVALIDATED once the
+                        // endpoint is gone. Never spin on a dead device (the
+                        // host sees frozen callbacks as a hang).
+                        let mut sz = 0u32;
+                        if com_call!(session.client, IAudioClient3Vtbl, GetBufferSize, &mut sz) < 0 {
+                            dead = true;
+                            break;
+                        }
+                        continue; // transient stall; keep listening, stay killable
                     }
                     break; // wait failed outright — event handle died
                 }
@@ -1176,6 +1208,7 @@ pub fn run_render(p: RenderParams) {
             } else {
                 let mut padding = 0u32;
                 if com_call!(session.client, IAudioClient3Vtbl, GetCurrentPadding, &mut padding) < 0 {
+                    dead = true;
                     break; // device invalidated (unplugged / format change)
                 }
                 (session.total_frames.saturating_sub(padding) as usize) / frames
@@ -1206,6 +1239,7 @@ pub fn run_render(p: RenderParams) {
                         if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
                             dev_frames, &mut data) < 0
                         {
+                            dead = true;
                             break;
                         }
                         std::ptr::write_bytes(data, 0, frames * ch * bytes_per_sample);
@@ -1234,6 +1268,7 @@ pub fn run_render(p: RenderParams) {
                 if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
                     dev_frames, &mut data) < 0
                 {
+                    dead = true;
                     break;
                 }
                 let off = sub as usize * frames;
@@ -1262,9 +1297,24 @@ pub fn run_render(p: RenderParams) {
                 }
                 rounds -= 1;
             }
+            if dead {
+                break;
+            }
             }
 
             com_call!(session.client, IAudioClient3Vtbl, Stop);
+            if dead && p.running.load(Ordering::Acquire) {
+                // Device disappeared mid-stream. Ask the host to reopen us —
+                // the fresh probe lands on whatever device is default now.
+                drop(session);
+                (p.asio_message)(
+                    K_ASIO_RESET_REQUEST,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                break 'attempts;
+            }
             if !escalate || !p.running.load(Ordering::Acquire) {
                 drop(session);
                 break 'attempts;

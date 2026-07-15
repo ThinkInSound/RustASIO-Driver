@@ -224,6 +224,7 @@ struct Engine {
     ring_dry: Arc<AtomicU64>,
     buffer_size: i32,
     buffer_switch: SendFnPtr,
+    asio_message: SendMsgPtr,
     running: Arc<AtomicBool>,
     thread_alive: Arc<AtomicBool>,
     sample_pos: Arc<AtomicU64>,
@@ -468,6 +469,7 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
         init_result: init_result.clone(),
         underruns: e.underruns.clone(),
         buffer_switch: e.buffer_switch.0,
+        asio_message: e.asio_message.0,
         asio_bufs: e.asio_bufs,
         asio_in_bufs: e.asio_in_bufs,
         with_input: e.with_input,
@@ -535,10 +537,13 @@ unsafe extern "system" fn drv_get_latencies(
     input: *mut i32,
     output: *mut i32,
 ) -> AsioError {
-    // ASIO buffer + one engine period per direction; aggregated buffers
+    // ASIO buffer + one device period per direction; aggregated buffers
     // (k > 1) render one ASIO buffer ahead, which adds a buffer of latency.
-    // Refined against real endpoint padding later in M4.
-    let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
+    // The RUNNING stream's period wins over the probe value — escalation may
+    // have grown it (and shrunk k). Refined against real padding later in M4.
+    let active = wasapi::ACTIVE_PERIOD.load(Ordering::Acquire) as i32;
+    let probe = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
+    let period = if active > 0 { active } else { probe };
     let out = engine_of(&*this).as_ref().map_or(2 * period, |e| {
         let pipeline = if e.buffer_size > period { e.buffer_size } else { 0 };
         e.buffer_size + period + pipeline
@@ -735,6 +740,7 @@ unsafe extern "system" fn drv_create_buffers(
         ring_dry: Arc::new(AtomicU64::new(0)),
         buffer_size,
         buffer_switch: SendFnPtr(cbs.buffer_switch),
+        asio_message: SendMsgPtr(cbs.asio_message),
         running: Arc::new(AtomicBool::new(false)),
         thread_alive: Arc::new(AtomicBool::new(false)),
         sample_pos: Arc::new(AtomicU64::new(0)),
