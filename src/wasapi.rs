@@ -17,10 +17,25 @@ use windows_sys::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
 };
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, SetThreadPriority, WaitForSingleObject,
     THREAD_PRIORITY_TIME_CRITICAL,
 };
+
+/// Monotonic nanoseconds for ASIO timestamps — hosts feed these to their
+/// clock PLL, so they must be real time, not derived from sample counts.
+pub fn qpc_nanos() -> u64 {
+    unsafe {
+        let (mut freq, mut count) = (0i64, 0i64);
+        QueryPerformanceFrequency(&mut freq);
+        QueryPerformanceCounter(&mut count);
+        if freq <= 0 {
+            return 0;
+        }
+        ((count as u128 * 1_000_000_000) / freq as u128) as u64
+    }
+}
 
 type HRESULT = i32;
 
@@ -783,6 +798,8 @@ pub struct RenderParams {
     pub running: Arc<AtomicBool>,
     pub thread_alive: Arc<AtomicBool>,
     pub sample_pos: Arc<AtomicU64>,
+    /// QPC nanoseconds latched when sample_pos was last advanced
+    pub sample_qpc: Arc<AtomicU64>,
     /// 0 = pending, 1 = ok, negative = failing HRESULT
     pub init_result: Arc<AtomicI32>,
     pub underruns: Arc<AtomicU64>,
@@ -1035,6 +1052,7 @@ pub fn run_render(p: RenderParams) {
                 com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer, p.frames, 0);
 
                 p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
+                p.sample_qpc.store(qpc_nanos(), Ordering::Release);
                 index ^= 1;
                 rounds -= 1;
             }

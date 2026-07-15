@@ -218,6 +218,8 @@ struct Engine {
     running: Arc<AtomicBool>,
     thread_alive: Arc<AtomicBool>,
     sample_pos: Arc<AtomicU64>,
+    /// QPC nanoseconds latched when sample_pos last advanced
+    sample_qpc: Arc<AtomicU64>,
     underruns: Arc<AtomicU64>,
 }
 unsafe impl Send for Engine {}
@@ -399,6 +401,7 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
         return ASE_OK; // already running
     }
     e.sample_pos.store(0, Ordering::Release);
+    e.sample_qpc.store(0, Ordering::Release);
     e.running.store(true, Ordering::Release);
     e.thread_alive.store(true, Ordering::Release);
 
@@ -407,6 +410,7 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
         running: e.running.clone(),
         thread_alive: e.thread_alive.clone(),
         sample_pos: e.sample_pos.clone(),
+        sample_qpc: e.sample_qpc.clone(),
         init_result: init_result.clone(),
         underruns: e.underruns.clone(),
         buffer_switch: e.buffer_switch.0,
@@ -556,11 +560,17 @@ unsafe extern "system" fn drv_get_sample_position(
     pos: *mut AsioSamples,
     stamp: *mut AsioSamples,
 ) -> AsioError {
-    let samples = engine_of(&*this)
-        .as_ref()
-        .map_or(0, |e| e.sample_pos.load(Ordering::Acquire));
-    let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
-    let nanos = (samples as f64 / rate * 1e9) as u64; // derived, stays consistent
+    let (samples, latched) = engine_of(&*this).as_ref().map_or((0, 0), |e| {
+        (
+            e.sample_pos.load(Ordering::Acquire),
+            e.sample_qpc.load(Ordering::Acquire),
+        )
+    });
+    // Real wall-clock time: hosts feed this stamp to their clock PLL, so a
+    // sample-derived value (perfect line, no jitter) starves the PLL of the
+    // actual device rate. Before the first render round, "now" is the best
+    // truth available.
+    let nanos = if latched != 0 { latched } else { wasapi::qpc_nanos() };
     (*pos).hi = (samples >> 32) as u32;
     (*pos).lo = samples as u32;
     (*stamp).hi = (nanos >> 32) as u32;
@@ -666,6 +676,7 @@ unsafe extern "system" fn drv_create_buffers(
         running: Arc::new(AtomicBool::new(false)),
         thread_alive: Arc::new(AtomicBool::new(false)),
         sample_pos: Arc::new(AtomicU64::new(0)),
+        sample_qpc: Arc::new(AtomicU64::new(0)),
         underruns: Arc::new(AtomicU64::new(0)),
     });
     ASE_OK
