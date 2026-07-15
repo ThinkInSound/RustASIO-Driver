@@ -550,8 +550,28 @@ unsafe extern "system" fn drv_dispose_buffers(this: *mut Driver) -> AsioError {
     ASE_OK
 }
 
-unsafe extern "system" fn drv_control_panel(_this: *mut Driver) -> AsioError {
-    ASE_NOT_PRESENT
+unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_TOPMOST,
+    };
+    // Placeholder panel (M4 replaces this with real settings UI). Called on
+    // the host's UI thread; blocking modal is fine here.
+    let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
+    let buffer = engine_of(&*this)
+        .as_ref()
+        .map_or("not created".to_string(), |e| format!("{} samples", e.buffer_size));
+    let text = format!(
+        "RustASIO v0.1 (milestone 2)\n\nSample rate: {rate} Hz\nBuffer: {buffer}\n\
+         Engine: silent placeholder — no audio device attached yet.\n\
+         Settings UI arrives in a later milestone."
+    );
+    MessageBoxW(
+        std::ptr::null_mut(),
+        wide(&text).as_ptr(),
+        wide("RustASIO").as_ptr(),
+        MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+    );
+    ASE_OK
 }
 
 unsafe extern "system" fn drv_future(
