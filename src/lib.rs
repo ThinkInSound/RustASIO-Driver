@@ -189,30 +189,44 @@ static VTBL: IASIOVtbl = IASIOVtbl {
 struct SendFnPtr(unsafe extern "system" fn(i32, AsioBool));
 unsafe impl Send for SendFnPtr {}
 
-/// M2 engine: owns the ASIO double-buffers and a thread that fires the
-/// host's bufferSwitch on a wall-clock schedule. No device, no sound —
+/// M2 engine: owns the ASIO double-buffers and a detached thread that fires
+/// the host's bufferSwitch on a wall-clock schedule. No device, no sound —
 /// just enough for a host to open, run, and show its transport moving.
+///
+/// Teardown rule (learned from a live Ableton deadlock): NEVER join the
+/// engine thread from a host call. The host calls stop() while holding its
+/// audio lock; if our thread is inside bufferSwitch waiting on that same
+/// lock, a join deadlocks the DAW. Instead: signal, wait bounded, walk away.
+/// The thread co-owns the buffer storage (Arc), so even an abandoned
+/// in-flight callback can never touch freed memory.
 struct Engine {
-    _storage: Vec<Box<[f32]>>, // backing memory for the pointers handed out
+    storage: Arc<Vec<Box<[f32]>>>, // shared with the thread — see rule above
     buffer_size: i32,
     buffer_switch: SendFnPtr,
     running: Arc<AtomicBool>,
+    thread_alive: Arc<AtomicBool>,
     sample_pos: Arc<AtomicU64>,
-    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Engine {
-    fn stop_thread(&mut self) {
+    /// Ask the thread to exit and give it up to ~250 ms to actually leave
+    /// the callback loop. On timeout the thread is abandoned; it exits on
+    /// its own once the host unblocks it, and the Arc keeps its memory valid.
+    fn signal_stop_and_wait(&self) {
         self.running.store(false, Ordering::Release);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        for _ in 0..250 {
+            if !self.thread_alive.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.stop_thread();
+        // Signal only — waiting here could run inside host teardown paths.
+        self.running.store(false, Ordering::Release);
     }
 }
 
@@ -305,19 +319,24 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
     let Some(e) = eng.as_mut() else {
         return ASE_NOT_PRESENT; // start before createBuffers
     };
-    if e.thread.is_some() {
+    if e.running.load(Ordering::Acquire) {
         return ASE_OK; // already running
     }
     e.sample_pos.store(0, Ordering::Release);
     e.running.store(true, Ordering::Release);
+    e.thread_alive.store(true, Ordering::Release);
 
     let running = e.running.clone();
+    let alive = e.thread_alive.clone();
     let pos = e.sample_pos.clone();
     let switch = e.buffer_switch;
     let frames = e.buffer_size as u64;
+    let storage_keepalive = e.storage.clone();
     let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
 
-    e.thread = Some(std::thread::spawn(move || {
+    // Detached on purpose — see the Engine teardown rule.
+    std::thread::spawn(move || {
+        let _storage = storage_keepalive; // outlives any in-flight callback
         // Wall-clock pacing with drift correction; precision needs here are
         // mild (silence sink). M3 replaces this with WASAPI event waits.
         let period = Duration::from_secs_f64(frames as f64 / rate);
@@ -332,16 +351,32 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
             }
             next += period;
             pos.fetch_add(frames, Ordering::AcqRel);
+            // Last-moment check narrows the stop()-to-callback race window.
+            if !running.load(Ordering::Acquire) {
+                break;
+            }
             unsafe { (switch.0)(index, ASIO_TRUE) };
             index ^= 1;
         }
-    }));
+        alive.store(false, Ordering::Release);
+    });
     ASE_OK
 }
 
 unsafe extern "system" fn drv_stop(this: *mut Driver) -> AsioError {
-    if let Some(e) = engine_of(&*this).as_mut() {
-        e.stop_thread();
+    // Clone the flags out, then wait WITHOUT holding the engine mutex —
+    // the host may call getSamplePosition from another thread meanwhile.
+    let flags = engine_of(&*this)
+        .as_ref()
+        .map(|e| (e.running.clone(), e.thread_alive.clone()));
+    if let Some((running, alive)) = flags {
+        running.store(false, Ordering::Release);
+        for _ in 0..250 {
+            if !alive.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     ASE_OK
 }
@@ -494,18 +529,24 @@ unsafe extern "system" fn drv_create_buffers(
 
     let cbs = &*(callbacks as *const AsioCallbacks);
     *eng = Some(Engine {
-        _storage: storage,
+        storage: Arc::new(storage),
         buffer_size,
         buffer_switch: SendFnPtr(cbs.buffer_switch),
         running: Arc::new(AtomicBool::new(false)),
+        thread_alive: Arc::new(AtomicBool::new(false)),
         sample_pos: Arc::new(AtomicU64::new(0)),
-        thread: None,
     });
     ASE_OK
 }
 
 unsafe extern "system" fn drv_dispose_buffers(this: *mut Driver) -> AsioError {
-    engine_of(&*this).take(); // Drop stops the thread and frees the buffers
+    // Take the engine out under the lock, then stop it outside the lock.
+    // Buffer memory is Arc-shared with the thread, so this is safe even if
+    // an abandoned callback is still in flight.
+    let engine = engine_of(&*this).take();
+    if let Some(e) = engine {
+        e.signal_stop_and_wait();
+    }
     ASE_OK
 }
 
