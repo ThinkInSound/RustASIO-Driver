@@ -211,6 +211,8 @@ struct Engine {
     asio_in_bufs: [*const f32; 4],
     with_input: bool,
     input_state: Arc<AtomicI32>,
+    ring_drops: Arc<AtomicU64>,
+    ring_dry: Arc<AtomicU64>,
     buffer_size: i32,
     buffer_switch: SendFnPtr,
     running: Arc<AtomicBool>,
@@ -412,6 +414,8 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
         asio_in_bufs: e.asio_in_bufs,
         with_input: e.with_input,
         input_state: e.input_state.clone(),
+        ring_drops: e.ring_drops.clone(),
+        ring_dry: e.ring_dry.clone(),
         frames: e.buffer_size as u32,
         mode: MODE_RESOLVED.load(Ordering::Acquire) as u8,
         storage_keepalive: e.storage.clone(),
@@ -655,6 +659,8 @@ unsafe extern "system" fn drv_create_buffers(
         asio_in_bufs,
         with_input,
         input_state: Arc::new(AtomicI32::new(0)),
+        ring_drops: Arc::new(AtomicU64::new(0)),
+        ring_dry: Arc::new(AtomicU64::new(0)),
         buffer_size,
         buffer_switch: SendFnPtr(cbs.buffer_switch),
         running: Arc::new(AtomicBool::new(false)),
@@ -683,13 +689,15 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     // Placeholder panel (M4 replaces this with real settings UI). Called on
     // the host's UI thread; blocking modal is fine here.
     let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
-    let (buffer, underruns, input_live) = {
+    let (buffer, underruns, input_live, drift, dry) = {
         let eng = engine_of(&*this);
         (
             eng.as_ref()
                 .map_or("not created".to_string(), |e| format!("{} samples", e.buffer_size)),
             eng.as_ref().map_or(0, |e| e.underruns.load(Ordering::Acquire)),
             eng.as_ref().map_or(0, |e| e.input_state.load(Ordering::Acquire)),
+            eng.as_ref().map_or(0, |e| e.ring_drops.load(Ordering::Acquire)),
+            eng.as_ref().map_or(0, |e| e.ring_dry.load(Ordering::Acquire)),
         )
     };
     let input = match (INPUT_AVAILABLE.load(Ordering::Acquire), input_live) {
@@ -710,7 +718,9 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     let text = format!(
         "RustASIO v0.1 (milestone 3c)\n\nMode: {mode}\n\
          Sample rate: {rate} Hz\nBuffer: {buffer}\nInput: {input}\n\
-         Device timeouts: {underruns}\n\n\
+         Device timeouts: {underruns}\n\
+         Input clock slips: {drift} (drift compensation, harmless)\n\
+         Input dry reads: {dry} (should stay 0 after warmup)\n\n\
          Mode config: %USERPROFILE%\\RustASIO.toml (mode = \"auto\" | \
          \"exclusive\" | \"shared\").\nSettings UI arrives in a later milestone."
     );

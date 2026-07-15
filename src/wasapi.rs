@@ -631,11 +631,18 @@ struct Ring {
     r: Vec<f32>,
     head: usize,
     len: usize,
+    last: (f32, f32),
 }
 
 impl Ring {
     fn new(capacity: usize) -> Self {
-        Ring { l: vec![0.0; capacity], r: vec![0.0; capacity], head: 0, len: 0 }
+        Ring {
+            l: vec![0.0; capacity],
+            r: vec![0.0; capacity],
+            head: 0,
+            len: 0,
+            last: (0.0, 0.0),
+        }
     }
     fn push(&mut self, l: f32, r: f32) {
         let cap = self.l.len();
@@ -647,6 +654,12 @@ impl Ring {
         self.l[tail] = l;
         self.r[tail] = r;
         self.len += 1;
+        self.last = (l, r);
+    }
+    /// Slip one frame upward by repeating the newest sample.
+    fn dup_last(&mut self) {
+        let (l, r) = self.last;
+        self.push(l, r);
     }
     fn pop(&mut self) -> Option<(f32, f32)> {
         if self.len == 0 {
@@ -772,6 +785,10 @@ pub struct RenderParams {
     pub with_input: bool,
     /// 0 = off, 1 = capturing, negative = capture open HRESULT
     pub input_state: Arc<AtomicI32>,
+    /// drift-compensation frame drops (capture clock fast vs render)
+    pub ring_drops: Arc<AtomicU64>,
+    /// pops from an empty ring (capture clock slow / packet gap too big)
+    pub ring_dry: Arc<AtomicU64>,
     pub frames: u32,
     pub mode: u8,
     /// keeps the ASIO buffer memory alive as long as this thread can run
@@ -890,11 +907,18 @@ pub fn run_render(p: RenderParams) {
 
         // Capture is best-effort: failure downgrades to silent inputs and is
         // reported via input_state, never blocks the output path.
-        let mut ring = Ring::new(8 * p.frames.max(64) as usize);
+        let frames_usz = p.frames.max(64) as usize;
+        let mut ring = Ring::new(8 * frames_usz);
         let capture = if p.with_input {
             match open_capture(session.rate) {
                 Ok(c) => {
                     p.input_state.store(1, Ordering::Release);
+                    // Prime with silence: capture packets arrive in ~10 ms
+                    // bursts while the render loop pops every period, so the
+                    // fill level needs headroom to never bottom out.
+                    for _ in 0..2 * frames_usz {
+                        ring.push(0.0, 0.0);
+                    }
                     Some(c)
                 }
                 Err(hr) => {
@@ -905,6 +929,12 @@ pub fn run_render(p: RenderParams) {
         } else {
             None
         };
+        // Capture and render clocks are never exactly the same rate in
+        // practice (learned live: monitoring turned crackly after minutes as
+        // the ring walked to a boundary). Keep the fill level in a window by
+        // slipping at most one frame per round — inaudible, unlike the
+        // boundary grind.
+        let ring_hi = 4 * frames_usz;
 
         let hr = com_call!(session.client, IAudioClient3Vtbl, Start);
         if hr < 0 {
@@ -948,10 +978,26 @@ pub fn run_render(p: RenderParams) {
                 // Feed the ASIO input half before handing it to the host.
                 if let Some(cap) = &capture {
                     drain_capture(cap, &mut ring);
+                    // Drift compensation: a fast capture clock creeps the
+                    // fill level up, a slow one bleeds it down. Slip at most
+                    // one frame per round to hold the window.
+                    if ring.len > ring_hi {
+                        ring.pop();
+                        p.ring_drops.fetch_add(1, Ordering::AcqRel);
+                    } else if ring.len < frames_usz / 2 {
+                        ring.dup_last();
+                        p.ring_drops.fetch_add(1, Ordering::AcqRel);
+                    }
                     let in_l = p.asio_in_bufs[index as usize] as *mut f32;
                     let in_r = p.asio_in_bufs[2 + index as usize] as *mut f32;
                     for i in 0..frames {
-                        let (l, r) = ring.pop().unwrap_or((0.0, 0.0));
+                        let (l, r) = match ring.pop() {
+                            Some(v) => v,
+                            None => {
+                                p.ring_dry.fetch_add(1, Ordering::AcqRel);
+                                (0.0, 0.0)
+                            }
+                        };
                         if !in_l.is_null() {
                             *in_l.add(i) = l;
                         }
