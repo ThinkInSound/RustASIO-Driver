@@ -193,6 +193,15 @@ static VTBL: IASIOVtbl = IASIOVtbl {
 struct SendFnPtr(unsafe extern "system" fn(i32, AsioBool));
 unsafe impl Send for SendFnPtr {}
 
+/// Host asioMessage callback, carried by the config watcher thread.
+#[derive(Clone, Copy)]
+struct SendMsgPtr(unsafe extern "system" fn(i32, i32, *mut c_void, *mut f64) -> i32);
+unsafe impl Send for SendMsgPtr {}
+
+/// asioMessage selector: ask the host to stop, dispose, and reopen us —
+/// the only way live config changes (mode, buffer size) can apply.
+const K_ASIO_RESET_REQUEST: i32 = 3;
+
 /// M2 engine: owns the ASIO double-buffers and a detached thread that fires
 /// the host's bufferSwitch on a wall-clock schedule. No device, no sound —
 /// just enough for a host to open, run, and show its transport moving.
@@ -221,6 +230,8 @@ struct Engine {
     /// QPC nanoseconds latched when sample_pos last advanced
     sample_qpc: Arc<AtomicU64>,
     underruns: Arc<AtomicU64>,
+    /// stops the config watcher thread (detached; signal only, never join)
+    watcher_stop: Arc<AtomicBool>,
 }
 unsafe impl Send for Engine {}
 
@@ -243,6 +254,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         // Signal only — waiting here could run inside host teardown paths.
         self.running.store(false, Ordering::Release);
+        self.watcher_stop.store(true, Ordering::Release);
     }
 }
 
@@ -270,6 +282,9 @@ static LAST_HR: AtomicI32 = AtomicI32::new(0);
 static MODE_RESOLVED: AtomicU32 = AtomicU32::new(wasapi::MODE_SHARED as u32);
 // 0 = no input, 1 = mic usable at the render rate, negative = probe HRESULT
 static INPUT_AVAILABLE: AtomicI32 = AtomicI32::new(0);
+// The config mode the last successful probe ran with — a differing
+// config_mode() means the query surface is stale and needs a re-probe.
+static CONFIG_MODE_USED: AtomicU32 = AtomicU32::new(wasapi::MODE_AUTO as u32);
 
 /// One value from %USERPROFILE%\RustASIO.toml — line-oriented on purpose,
 /// the config is two known keys, not general TOML.
@@ -367,11 +382,22 @@ unsafe extern "system" fn drv_init(_this: *mut Driver, _sys_handle: *mut c_void)
     // Discover what a stream would get right now (opening exclusive briefly
     // when configured — the only way to learn the aligned buffer size); this
     // feeds getBufferSize/getSampleRate before any stream exists.
-    match wasapi::probe(config_mode()) {
+    match run_probe() {
+        Ok(()) => ASIO_TRUE,
+        Err(_) => 0, // ASIOFalse — host will show a driver error and ask us why
+    }
+}
+
+/// Probe the device with the configured mode and publish what the query
+/// surface (getBufferSize/getSampleRate/getChannels) reports.
+fn run_probe() -> Result<(), i32> {
+    let mode = config_mode();
+    match wasapi::probe(mode) {
         Ok(info) => {
             SAMPLE_RATE_BITS.store((info.rate as f64).to_bits(), Ordering::Release);
             PERIOD_FRAMES.store(info.period_frames, Ordering::Release);
             MODE_RESOLVED.store(info.resolved_mode as u32, Ordering::Release);
+            CONFIG_MODE_USED.store(mode as u32, Ordering::Release);
             INPUT_AVAILABLE.store(
                 match wasapi::probe_input(info.rate) {
                     Ok(()) => 1,
@@ -380,12 +406,23 @@ unsafe extern "system" fn drv_init(_this: *mut Driver, _sys_handle: *mut c_void)
                 Ordering::Release,
             );
             LAST_HR.store(0, Ordering::Release);
-            ASIO_TRUE
+            Ok(())
         }
         Err(hr) => {
             LAST_HR.store(hr, Ordering::Release);
-            0 // ASIOFalse — host will show a driver error and ask us why
+            Err(hr)
         }
+    }
+}
+
+/// After a reset the host reopens without calling init() again; if the mode
+/// key changed meanwhile, the published period/rate belong to the old mode.
+/// Only safe with no engine — probing can open the device exclusively.
+fn refresh_probe_if_reconfigured(d: &Driver) {
+    if engine_of(d).is_none()
+        && config_mode() as u32 != CONFIG_MODE_USED.load(Ordering::Acquire)
+    {
+        let _ = run_probe(); // failure keeps the previous published values
     }
 }
 
@@ -507,12 +544,13 @@ unsafe extern "system" fn drv_get_latencies(
 }
 
 unsafe extern "system" fn drv_get_buffer_size(
-    _this: *mut Driver,
+    this: *mut Driver,
     min: *mut i32,
     max: *mut i32,
     preferred: *mut i32,
     granularity: *mut i32,
 ) -> AsioError {
+    refresh_probe_if_reconfigured(&*this);
     // The device engine period is the floor; the host may also take 2× or 4×
     // (bufferSwitch aggregated over k periods, endpoint still fed per period).
     let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
@@ -632,6 +670,7 @@ unsafe extern "system" fn drv_create_buffers(
     if num_channels < 1 || num_channels > 4 || !(1..=8192).contains(&buffer_size) {
         return ASE_INVALID_PARAMETER;
     }
+    refresh_probe_if_reconfigured(&*this); // before taking the engine lock
     let mut eng = engine_of(&*this);
     eng.take(); // drop any previous engine (stops its thread via Drop)
 
@@ -680,6 +719,7 @@ unsafe extern "system" fn drv_create_buffers(
     }
 
     let cbs = &*(callbacks as *const AsioCallbacks);
+    let watcher_stop = Arc::new(AtomicBool::new(false));
     *eng = Some(Engine {
         storage: Arc::new(storage),
         asio_bufs,
@@ -695,6 +735,39 @@ unsafe extern "system" fn drv_create_buffers(
         sample_pos: Arc::new(AtomicU64::new(0)),
         sample_qpc: Arc::new(AtomicU64::new(0)),
         underruns: Arc::new(AtomicU64::new(0)),
+        watcher_stop: watcher_stop.clone(),
+    });
+    drop(eng);
+
+    // Config watcher (FlexASIO pattern): a live stream can't change mode or
+    // buffer size, so when the config diverges from what this engine opened
+    // with, ask the host to tear down and reopen via kAsioResetRequest.
+    // Detached + signal-only teardown, same rule as the engine thread.
+    let msg = SendMsgPtr(cbs.asio_message);
+    let base_mode = config_mode();
+    let base_buffer = preferred_frames(PERIOD_FRAMES.load(Ordering::Acquire) as i32);
+    std::thread::spawn(move || {
+        let mut ticks = 0u32;
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            if watcher_stop.load(Ordering::Acquire) {
+                return;
+            }
+            ticks += 1;
+            if ticks % 4 != 0 {
+                continue; // stay killable at 250 ms, hit the disk only at 1 s
+            }
+            let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
+            if config_mode() != base_mode || preferred_frames(period) != base_buffer {
+                if watcher_stop.load(Ordering::Acquire) {
+                    return; // engine died while we read the config
+                }
+                unsafe {
+                    (msg.0)(K_ASIO_RESET_REQUEST, 0, std::ptr::null_mut(), std::ptr::null_mut());
+                }
+                return; // host reopens; the next engine brings a new watcher
+            }
+        }
     });
     ASE_OK
 }
@@ -768,8 +841,9 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
          Input dry reads: {dry} (should stay 0 after warmup)\n\n\
          Config: %USERPROFILE%\\RustASIO.toml\n\
          mode = \"auto\" | \"exclusive\" | \"shared\"\n\
-         buffer = <frames> (snapped to 1/2/4 x period; applies on next \
-         driver reload)\nSettings dialog arrives later in M4."
+         buffer = <frames> (snapped to 1/2/4 x period)\n\
+         Edits apply live: the driver asks the host to reopen it.\n\
+         Settings dialog arrives later in M4."
     );
     // Own thread: a modal box on the host's UI thread freezes the DAW window
     // until dismissed (seen in Ableton). State was snapshotted above, so the
