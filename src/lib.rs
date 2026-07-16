@@ -579,15 +579,17 @@ unsafe extern "system" fn drv_get_latencies(
     input: *mut i32,
     output: *mut i32,
 ) -> AsioError {
-    // ASIO buffer + one device period per direction; aggregated buffers
-    // (k > 1) render one ASIO buffer ahead, which adds a buffer of latency.
-    // The RUNNING stream's period wins over the probe value — escalation may
-    // have grown it (and shrunk k). Refined against real padding later in M4.
+    // Output: a host-written sample waits behind the endpoint buffer (the
+    // REAL one — shared engines buffer more than one period), plus one ASIO
+    // buffer of pipeline when k > 1 (aggregation renders a buffer ahead).
+    // Input: a mic sample waits up to one capture packet cadence, then
+    // behind the ring's steady-state fill (primed at 2× the ASIO buffer).
+    // Best knowledge wins: running stream, then the discovered floor
+    // (survives between streams), then the probe value. Everything here is
+    // an atomic load at query time — the render loop is untouched.
     let active = wasapi::ACTIVE_PERIOD.load(Ordering::Acquire) as i32;
     let floor = wasapi::PERIOD_FLOOR.load(Ordering::Acquire) as i32;
     let probe = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
-    // Best knowledge wins: running stream, then the discovered sustainable
-    // floor (survives between streams), then the probe value.
     let period = if active > 0 {
         active
     } else if floor > 0 {
@@ -595,11 +597,25 @@ unsafe extern "system" fn drv_get_latencies(
     } else {
         probe
     };
-    let out = engine_of(&*this).as_ref().map_or(2 * period, |e| {
+    let total = match wasapi::ACTIVE_TOTAL.load(Ordering::Acquire) as i32 {
+        0 => period, // no stream yet: exclusive endpoint == period
+        t => t,
+    };
+    let eng = engine_of(&*this);
+    let out = eng.as_ref().map_or(period + total, |e| {
         let pipeline = if e.buffer_size > period { e.buffer_size } else { 0 };
-        e.buffer_size + period + pipeline
+        e.buffer_size + total + pipeline
     });
-    *input = if INPUT_AVAILABLE.load(Ordering::Acquire) == 1 { out } else { 0 };
+    let cap_period = wasapi::CAPTURE_PERIOD.load(Ordering::Acquire) as i32;
+    let in_lat = eng.as_ref().map_or(out, |e| {
+        if cap_period > 0 {
+            cap_period + 2 * e.buffer_size
+        } else {
+            out // no capture running: mirror output, hosts ignore it
+        }
+    });
+    drop(eng);
+    *input = if INPUT_AVAILABLE.load(Ordering::Acquire) == 1 { in_lat } else { 0 };
     *output = out;
     ASE_OK
 }

@@ -782,6 +782,18 @@ unsafe fn open_capture_on(device: *mut c_void, render_rate: u32) -> Result<Captu
         release(client);
         return Err(hr);
     }
+    // Capture packets arrive at the device's default period cadence — that
+    // wait is real input latency; publish it for getLatencies (query cost
+    // only, nothing touches the render loop).
+    let (mut def_period, mut min_period) = (0i64, 0i64);
+    if com_call!(client, IAudioClient3Vtbl, GetDevicePeriod, &mut def_period, &mut min_period) >= 0
+        && def_period > 0
+    {
+        CAPTURE_PERIOD.store(
+            (def_period as u64 * render_rate as u64 / 10_000_000) as u32,
+            Ordering::Release,
+        );
+    }
     Ok(CaptureSession { client, capture, channels, fmt })
 }
 
@@ -979,6 +991,13 @@ unsafe fn read_selected_render_name() -> Option<String> {
 /// getLatencies reports from this — after escalation the probe-time period
 /// is a lie.
 pub static ACTIVE_PERIOD: AtomicU32 = AtomicU32::new(0);
+/// Endpoint buffer of the running stream (frames). Exclusive: == period.
+/// Shared: the engine buffer, typically 2×+ the period — the real number a
+/// written sample waits behind.
+pub static ACTIVE_TOTAL: AtomicU32 = AtomicU32::new(0);
+/// Capture-side device period (frames at the render rate); 0 = no capture.
+/// Input samples wait up to one of these before a packet reaches the ring.
+pub static CAPTURE_PERIOD: AtomicU32 = AtomicU32::new(0);
 
 // Host asioMessage selectors used from the render thread (protocol facts).
 const K_ASIO_RESET_REQUEST: i32 = 3;
@@ -990,6 +1009,8 @@ const K_ASIO_LATENCIES_CHANGED: i32 = 6;
 pub fn probe(mode: u8) -> Result<DeviceInfo, HRESULT> {
     PERIOD_FLOOR.store(0, Ordering::Release);
     ACTIVE_PERIOD.store(0, Ordering::Release);
+    ACTIVE_TOTAL.store(0, Ordering::Release);
+    CAPTURE_PERIOD.store(0, Ordering::Release);
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr == 0; // S_OK means we balance with CoUninitialize
@@ -1332,6 +1353,7 @@ pub fn run_render(p: RenderParams) {
             first_attempt = false;
             p.init_result.store(1, Ordering::Release);
             ACTIVE_PERIOD.store(dev_frames, Ordering::Release);
+            ACTIVE_TOTAL.store(session.total_frames, Ordering::Release);
 
             // Probation: prove the device sustains realtime at this period.
             let probation_ns = (4_000_000_000u64 * p.asio_frames as u64 / session.rate as u64)
