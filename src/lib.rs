@@ -1063,7 +1063,11 @@ unsafe extern "system" fn drv_future(
 }
 
 unsafe extern "system" fn drv_output_ready(_this: *mut Driver) -> AsioError {
-    ASE_NOT_PRESENT
+    // Supported and honest: the render path copies host output into the
+    // endpoint immediately after bufferSwitch returns — no extra buffer is
+    // held back, so hosts that schedule around outputReady (Cubase family)
+    // may shave a block from their own compensation. Nothing to do here.
+    ASE_OK
 }
 
 // ── class factory (static, no allocation) ─────────────────────────────────────
@@ -1236,7 +1240,7 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
         && set_reg_value(HKEY_CLASSES_ROOT, &inproc_key, None, &path)
         && set_reg_value(HKEY_CLASSES_ROOT, &inproc_key, Some("ThreadingModel"), "Both")
         && set_reg_value(HKEY_LOCAL_MACHINE, &asio_key, Some("CLSID"), CLSID_STR)
-        && set_reg_value(HKEY_LOCAL_MACHINE, &asio_key, Some("Description"), "RustASIO (Milestone 1)");
+        && set_reg_value(HKEY_LOCAL_MACHINE, &asio_key, Some("Description"), DRIVER_NAME);
 
     if ok {
         S_OK
