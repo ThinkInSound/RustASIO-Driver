@@ -532,6 +532,11 @@ unsafe extern "system" fn drv_get_error_message(_this: *mut Driver, text: *mut u
         "RustASIO: device unusable in this mode - check device & mode in \
          the control panel"
             .to_string()
+    } else if hr == 0x8889000Au32 as i32 {
+        // AUDCLNT_E_DEVICE_IN_USE
+        "RustASIO: device is held exclusively by another application - \
+         close it or pick a different device in the control panel"
+            .to_string()
     } else {
         format!("RustASIO: WASAPI error HRESULT {:#010X}", hr as u32)
     };
