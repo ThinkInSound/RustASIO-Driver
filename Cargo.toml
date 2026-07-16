@@ -9,6 +9,13 @@ crate-type = ["cdylib"]
 # windows-sys (raw FFI) instead of the `windows` crate: hand-rolled COM
 # vtables fight the `windows` crate's own COM machinery; raw bindings are
 # the honest fit here and compile much faster.
+[features]
+# devinfo: panel shows git stamp + loaded DLL path. On by default for daily
+# development; official/public builds strip it:
+#   cargo build --release --no-default-features
+default = ["devinfo"]
+devinfo = []
+
 [dependencies.windows-sys]
 version = "0.59"
 features = [

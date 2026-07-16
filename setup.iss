@@ -1,5 +1,7 @@
 ; Inno Setup script for the RustASIO driver
-; Build with: ISCC setup.iss  (output: installer\RustASIO-Setup.exe)
+; Official build (no dev info in the panel):
+;   cargo build --release --no-default-features && ISCC setup.iss
+; Output: installer\RustASIO-Setup.exe
 
 #define AppName "RustASIO"
 #define AppVersion "0.1.0"
