@@ -976,8 +976,13 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     };
     let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
     let device = wasapi::device_name();
+    // Which build is actually loaded: git stamp + the path the host mapped.
+    // An installed copy and a dev build are otherwise indistinguishable.
+    let build = concat!(env!("CARGO_PKG_VERSION"), " (", env!("BUILD_ID"), ")");
+    let path = dll_path().unwrap_or_default();
     let text = format!(
-        "Device: {device}\n{mode} · {rate} Hz · {buffer}\n\
+        "RustASIO {build}\n{path}\n\n\
+         Device: {device}\n{mode} · {rate} Hz · {buffer}\n\
          Input: {input}\n\
          Underruns {underruns} · Late {late} · Slips {drift} · Dry {dry}\n\n\
          Changes apply live."

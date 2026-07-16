@@ -134,7 +134,7 @@ pub fn show(
             120,
             120,
             500,
-            384,
+            418,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
@@ -165,54 +165,54 @@ pub fn show(
             )
         };
 
-        let status_ctl = mk("STATIC", status, 0, 12, 10, 460, 90, 0);
-        let l1 = mk("STATIC", "Output device", 0, 12, 110, 120, 20, 0);
+        let status_ctl = mk("STATIC", status, 0, 12, 10, 460, 124, 0);
+        let l1 = mk("STATIC", "Output device", 0, 12, 144, 120, 20, 0);
         let device = mk(
             "COMBOBOX",
             "",
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
             140,
-            106,
+            140,
             330,
             240,
             0,
         );
-        let l_in = mk("STATIC", "Input device", 0, 12, 142, 120, 20, 0);
+        let l_in = mk("STATIC", "Input device", 0, 12, 176, 120, 20, 0);
         let input = mk(
             "COMBOBOX",
             "",
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
             140,
-            138,
+            172,
             330,
             240,
             0,
         );
-        let l2 = mk("STATIC", "Mode", 0, 12, 174, 120, 20, 0);
+        let l2 = mk("STATIC", "Mode", 0, 12, 208, 120, 20, 0);
         let mode = mk(
             "COMBOBOX",
             "",
             WS_TABSTOP | CBS_DROPDOWNLIST as u32,
             140,
-            170,
+            204,
             330,
             140,
             0,
         );
-        let l3 = mk("STATIC", "Buffer size", 0, 12, 206, 120, 20, 0);
+        let l3 = mk("STATIC", "Buffer size", 0, 12, 240, 120, 20, 0);
         let buffer = mk(
             "COMBOBOX",
             "",
             WS_TABSTOP | CBS_DROPDOWNLIST as u32,
             140,
-            202,
+            236,
             330,
             140,
             0,
         );
-        let b_ok = mk("BUTTON", "OK", WS_TABSTOP, 200, 254, 80, 26, IDC_OK);
-        let b_apply = mk("BUTTON", "Apply", WS_TABSTOP, 290, 254, 80, 26, IDC_APPLY);
-        let b_cancel = mk("BUTTON", "Cancel", WS_TABSTOP, 380, 254, 80, 26, IDC_CANCEL);
+        let b_ok = mk("BUTTON", "OK", WS_TABSTOP, 200, 288, 80, 26, IDC_OK);
+        let b_apply = mk("BUTTON", "Apply", WS_TABSTOP, 290, 288, 80, 26, IDC_APPLY);
+        let b_cancel = mk("BUTTON", "Cancel", WS_TABSTOP, 380, 288, 80, 26, IDC_CANCEL);
         for h in [
             status_ctl, l1, device, l_in, input, l2, mode, l3, buffer, b_ok, b_apply, b_cancel,
         ] {
