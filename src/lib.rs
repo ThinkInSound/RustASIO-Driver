@@ -542,8 +542,17 @@ unsafe extern "system" fn drv_get_latencies(
     // The RUNNING stream's period wins over the probe value — escalation may
     // have grown it (and shrunk k). Refined against real padding later in M4.
     let active = wasapi::ACTIVE_PERIOD.load(Ordering::Acquire) as i32;
+    let floor = wasapi::PERIOD_FLOOR.load(Ordering::Acquire) as i32;
     let probe = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
-    let period = if active > 0 { active } else { probe };
+    // Best knowledge wins: running stream, then the discovered sustainable
+    // floor (survives between streams), then the probe value.
+    let period = if active > 0 {
+        active
+    } else if floor > 0 {
+        floor
+    } else {
+        probe
+    };
     let out = engine_of(&*this).as_ref().map_or(2 * period, |e| {
         let pipeline = if e.buffer_size > period { e.buffer_size } else { 0 };
         e.buffer_size + period + pipeline

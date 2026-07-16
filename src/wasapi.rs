@@ -785,7 +785,7 @@ pub struct DeviceInfo {
 /// Lets the next stream open directly at the working period instead of
 /// re-suffering the choppy probation ladder. Reset on every probe — the
 /// default device may have changed.
-static PERIOD_FLOOR: AtomicU32 = AtomicU32::new(0);
+pub static PERIOD_FLOOR: AtomicU32 = AtomicU32::new(0);
 
 /// Device period of the currently running stream (0 = no stream yet).
 /// getLatencies reports from this — after escalation the probe-time period
@@ -1169,16 +1169,31 @@ pub fn run_render(p: RenderParams) {
                             probation = false; // nothing left to try; counters tell
                         } else {
                             probation = false;
-                            if dev_frames > p.frames {
-                                PERIOD_FLOOR.store(dev_frames, Ordering::Release);
-                                // The escalated period changed real latency;
-                                // tell the host to re-read getLatencies.
-                                (p.asio_message)(
+                            // Fire host notices only when the floor is NEWLY
+                            // discovered — a reopened stream landing on the
+                            // cached floor must not re-fire (reset loop).
+                            if dev_frames > p.frames
+                                && PERIOD_FLOOR.swap(dev_frames, Ordering::AcqRel) != dev_frames
+                            {
+                                // Escalation changed real latency. Hosts that
+                                // honor kAsioLatenciesChanged (return 1)
+                                // re-read getLatencies; for the rest, a reset
+                                // reopens instantly at the cached floor and
+                                // guarantees a fresh read.
+                                let handled = (p.asio_message)(
                                     K_ASIO_LATENCIES_CHANGED,
                                     0,
                                     std::ptr::null_mut(),
                                     std::ptr::null_mut(),
                                 );
+                                if handled == 0 {
+                                    (p.asio_message)(
+                                        K_ASIO_RESET_REQUEST,
+                                        0,
+                                        std::ptr::null_mut(),
+                                        std::ptr::null_mut(),
+                                    );
+                                }
                             }
                         }
                     }
