@@ -16,11 +16,11 @@ use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    IsDialogMessageW, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, ShowWindow, TranslateMessage, CBS_DROPDOWNLIST, CB_ADDSTRING,
-    CB_GETCURSEL, CB_SETCURSEL, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_DESTROY,
-    WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    IsDialogMessageW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage,
+    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, IDC_ARROW, MSG, SW_SHOW,
+    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD,
+    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::wide;
@@ -33,6 +33,7 @@ const COLOR_BTNFACE: usize = 15;
 /// Live panel state (single instance — guarded by PANEL_OPEN in lib.rs).
 /// HWNDs stored as usize so the Mutex stays Send.
 struct State {
+    status: usize,
     device: usize,
     input: usize,
     mode: usize,
@@ -41,6 +42,8 @@ struct State {
     input_names: Vec<String>,
     period: i32,
 }
+
+const REFRESH_TIMER: usize = 1;
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn apply_from_controls() {
@@ -84,11 +87,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             }
             0
         }
+        WM_TIMER => {
+            // Live status: device info lands ~1 s after an Apply once the
+            // host reopens the driver; counters tick while streaming.
+            let status = STATE
+                .lock()
+                .ok()
+                .and_then(|s| s.as_ref().map(|s| s.status));
+            if let Some(h) = status {
+                let text = crate::panel_status_text();
+                SetWindowTextW(h as HWND, wide(&text).as_ptr());
+            }
+            0
+        }
         WM_CLOSE => {
             DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
+            KillTimer(hwnd, REFRESH_TIMER);
             PostQuitMessage(0);
             0
         }
@@ -272,6 +289,7 @@ pub fn show(
 
         if let Ok(mut st) = STATE.lock() {
             *st = Some(State {
+                status: status_ctl as usize,
                 device: device as usize,
                 input: input as usize,
                 mode: mode as usize,
@@ -282,6 +300,7 @@ pub fn show(
             });
         }
 
+        SetTimer(hwnd, REFRESH_TIMER, 1000, None);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
 

@@ -881,6 +881,16 @@ unsafe extern "system" fn drv_create_buffers(
         late_switches: Arc::new(AtomicU64::new(0)),
         watcher_stop: watcher_stop.clone(),
     });
+    if let Some(e) = eng.as_ref() {
+        *PANEL_STATS.lock().unwrap_or_else(PoisonError::into_inner) = Some(PanelStats {
+            buffer_size: e.buffer_size,
+            underruns: e.underruns.clone(),
+            late: e.late_switches.clone(),
+            drops: e.ring_drops.clone(),
+            dry: e.ring_dry.clone(),
+            input_state: e.input_state.clone(),
+        });
+    }
     drop(eng);
 
     // Config watcher (FlexASIO pattern): a live stream can't change mode or
@@ -937,6 +947,65 @@ unsafe extern "system" fn drv_dispose_buffers(this: *mut Driver) -> AsioError {
 /// host's Hardware Setup button stays clickable and would stack boxes.
 static PANEL_OPEN: AtomicBool = AtomicBool::new(false);
 
+/// Counter handles of the current engine, published for the panel's live
+/// status (its thread has no driver pointer; Arcs stay valid regardless of
+/// engine teardown). Replaced wholesale at every createBuffers.
+struct PanelStats {
+    buffer_size: i32,
+    underruns: Arc<AtomicU64>,
+    late: Arc<AtomicU64>,
+    drops: Arc<AtomicU64>,
+    dry: Arc<AtomicU64>,
+    input_state: Arc<AtomicI32>,
+}
+static PANEL_STATS: Mutex<Option<PanelStats>> = Mutex::new(None);
+
+/// The panel's status block, rebuilt from globals only — safe from any
+/// thread, refreshed by the panel's 1 Hz timer while it is open.
+pub(crate) fn panel_status_text() -> String {
+    let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
+    let stats = PANEL_STATS.lock().unwrap_or_else(PoisonError::into_inner);
+    let (buffer, underruns, input_live, drift, dry, late) = match stats.as_ref() {
+        Some(s) => (
+            format!("{} samples", s.buffer_size),
+            s.underruns.load(Ordering::Acquire),
+            s.input_state.load(Ordering::Acquire),
+            s.drops.load(Ordering::Acquire),
+            s.dry.load(Ordering::Acquire),
+            s.late.load(Ordering::Acquire),
+        ),
+        None => ("not created".to_string(), 0, 0, 0, 0, 0),
+    };
+    drop(stats);
+    let input = match (INPUT_AVAILABLE.load(Ordering::Acquire), input_live) {
+        (1, 1) => "capturing".to_string(),
+        (1, s) if s < 0 => format!("open failed ({:#010X})", s as u32),
+        (1, _) => "ready".to_string(),
+        (s, _) if s < 0 => format!("unavailable ({:#010X})", s as u32),
+        _ => "unavailable".to_string(),
+    };
+    let mode = match MODE_RESOLVED.load(Ordering::Acquire) as u8 {
+        wasapi::MODE_EXCLUSIVE => "WASAPI exclusive",
+        _ => "WASAPI shared",
+    };
+    let device = wasapi::device_name();
+    #[cfg(feature = "devinfo")]
+    let ident = format!(
+        "RustASIO {} ({})\n{}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        env!("BUILD_ID"),
+        dll_path().unwrap_or_default()
+    );
+    #[cfg(not(feature = "devinfo"))]
+    let ident = concat!("RustASIO ", env!("CARGO_PKG_VERSION"), "\n\n").to_string();
+    format!(
+        "{ident}Device: {device}\n{mode} · {rate} Hz · {buffer}\n\
+         Input: {input}\n\
+         Underruns {underruns} · Late {late} · Slips {drift} · Dry {dry}\n\n\
+         Changes apply live."
+    )
+}
+
 unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow};
     if PANEL_OPEN
@@ -950,50 +1019,9 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
         }
         return ASE_OK;
     }
-    let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
-    let (buffer, underruns, input_live, drift, dry, late) = {
-        let eng = engine_of(&*this);
-        (
-            eng.as_ref()
-                .map_or("not created".to_string(), |e| format!("{} samples", e.buffer_size)),
-            eng.as_ref().map_or(0, |e| e.underruns.load(Ordering::Acquire)),
-            eng.as_ref().map_or(0, |e| e.input_state.load(Ordering::Acquire)),
-            eng.as_ref().map_or(0, |e| e.ring_drops.load(Ordering::Acquire)),
-            eng.as_ref().map_or(0, |e| e.ring_dry.load(Ordering::Acquire)),
-            eng.as_ref().map_or(0, |e| e.late_switches.load(Ordering::Acquire)),
-        )
-    };
-    let input = match (INPUT_AVAILABLE.load(Ordering::Acquire), input_live) {
-        (1, 1) => "capturing".to_string(),
-        (1, s) if s < 0 => format!("open failed ({:#010X})", s as u32),
-        (1, _) => "ready".to_string(),
-        (s, _) if s < 0 => format!("unavailable ({:#010X})", s as u32),
-        _ => "unavailable".to_string(),
-    };
-    let mode = match MODE_RESOLVED.load(Ordering::Acquire) as u8 {
-        wasapi::MODE_EXCLUSIVE => "WASAPI exclusive",
-        _ => "WASAPI shared",
-    };
+    let _ = this; // status comes from globals so the panel can refresh itself
     let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
-    let device = wasapi::device_name();
-    // Dev builds identify themselves: git stamp + the path the host mapped
-    // (an installed copy and a dev build are otherwise indistinguishable).
-    // Public builds (--no-default-features) show the bare version.
-    #[cfg(feature = "devinfo")]
-    let ident = format!(
-        "RustASIO {} ({})\n{}\n\n",
-        env!("CARGO_PKG_VERSION"),
-        env!("BUILD_ID"),
-        dll_path().unwrap_or_default()
-    );
-    #[cfg(not(feature = "devinfo"))]
-    let ident = concat!("RustASIO ", env!("CARGO_PKG_VERSION"), "\n\n").to_string();
-    let text = format!(
-        "{ident}Device: {device}\n{mode} · {rate} Hz · {buffer}\n\
-         Input: {input}\n\
-         Underruns {underruns} · Late {late} · Slips {drift} · Dry {dry}\n\n\
-         Changes apply live."
-    );
+    let text = panel_status_text();
     let outputs = wasapi::render_device_names();
     let inputs = wasapi::capture_device_names();
     let cur_device = config_device();
