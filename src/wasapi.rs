@@ -187,7 +187,48 @@ struct IMMDeviceVtbl {
         *mut c_void,
         *mut *mut c_void,
     ) -> HRESULT,
+    OpenPropertyStore: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
     // remaining slots unused
+}
+
+#[repr(C)]
+struct PropertyKey {
+    fmtid: GUID,
+    pid: u32,
+}
+
+/// PROPVARIANT, truncated to what VT_LPWSTR needs (16-byte data payload).
+#[repr(C)]
+struct PropVariant {
+    vt: u16,
+    r1: u16,
+    r2: u16,
+    r3: u16,
+    data: [u64; 2],
+}
+const VT_LPWSTR: u16 = 31;
+
+const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+    fmtid: GUID {
+        data1: 0xA45C254E,
+        data2: 0xDF1C,
+        data3: 0x4EFD,
+        data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    },
+    pid: 14,
+};
+
+#[repr(C)]
+struct IPropertyStoreVtbl {
+    iunk: IUnknownPrefix,
+    GetCount: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    GetAt: unsafe extern "system" fn(*mut c_void, u32, *mut PropertyKey) -> HRESULT,
+    GetValue: unsafe extern "system" fn(
+        *mut c_void,
+        *const PropertyKey,
+        *mut PropVariant,
+    ) -> HRESULT,
+    // SetValue/Commit unused
 }
 
 #[repr(C)]
@@ -787,6 +828,52 @@ pub struct DeviceInfo {
 /// default device may have changed.
 pub static PERIOD_FLOOR: AtomicU32 = AtomicU32::new(0);
 
+/// Friendly name of the endpoint the last probe bound — the driver follows
+/// the Windows default output, and the panel must SHOW which one that was
+/// (generic class devices all enumerate as "USB Audio Device").
+static DEVICE_NAME: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn device_name() -> String {
+    DEVICE_NAME
+        .lock()
+        .map(|s| {
+            if s.is_empty() {
+                "(unknown)".to_string()
+            } else {
+                s.clone()
+            }
+        })
+        .unwrap_or_default()
+}
+
+unsafe fn read_default_render_name() -> Option<String> {
+    let device = default_render_device().ok()?;
+    let mut store: *mut c_void = std::ptr::null_mut();
+    let hr = com_call!(device, IMMDeviceVtbl, OpenPropertyStore, 0 /* STGM_READ */, &mut store);
+    let name = if hr >= 0 {
+        let mut pv = PropVariant { vt: 0, r1: 0, r2: 0, r3: 0, data: [0; 2] };
+        let hr = com_call!(store, IPropertyStoreVtbl, GetValue, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv);
+        let n = if hr >= 0 && pv.vt == VT_LPWSTR && pv.data[0] != 0 {
+            let pwsz = pv.data[0] as *const u16;
+            let mut len = 0usize;
+            while *pwsz.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(pwsz, len));
+            CoTaskMemFree(pwsz as *const c_void);
+            Some(s)
+        } else {
+            None
+        };
+        release(store);
+        n
+    } else {
+        None
+    };
+    release(device);
+    name
+}
+
 /// Device period of the currently running stream (0 = no stream yet).
 /// getLatencies reports from this — after escalation the probe-time period
 /// is a lie.
@@ -805,6 +892,9 @@ pub fn probe(mode: u8) -> Result<DeviceInfo, HRESULT> {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr == 0; // S_OK means we balance with CoUninitialize
+        if let Ok(mut n) = DEVICE_NAME.lock() {
+            *n = read_default_render_name().unwrap_or_default();
+        }
         let result = open_mode(mode, None).map(|s| DeviceInfo {
             rate: s.rate,
             period_frames: s.frames,

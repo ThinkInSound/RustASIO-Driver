@@ -854,8 +854,10 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
         _ => "WASAPI shared (IAudioClient3)",
     };
     let period = PERIOD_FRAMES.load(Ordering::Acquire);
+    let device = wasapi::device_name();
     let text = format!(
-        "RustASIO v0.1 (milestone 4)\n\nMode: {mode}\n\
+        "RustASIO v0.1 (milestone 4)\n\nDevice: {device} (Windows default \
+         output — change it in Sound settings)\nMode: {mode}\n\
          Sample rate: {rate} Hz\nBuffer: {buffer} (device period {period})\n\
          Input: {input}\n\
          Device timeouts: {underruns}\n\
