@@ -289,8 +289,9 @@ static INPUT_AVAILABLE: AtomicI32 = AtomicI32::new(0);
 // The config mode the last successful probe ran with — a differing
 // config_mode() means the query surface is stale and needs a re-probe.
 static CONFIG_MODE_USED: AtomicU32 = AtomicU32::new(wasapi::MODE_AUTO as u32);
-// Same idea for the device key.
+// Same idea for the device keys (output + input).
 static CONFIG_DEVICE_USED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static CONFIG_INPUT_USED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// One value from %USERPROFILE%\RustASIO.toml — line-oriented on purpose,
 /// the config is two known keys, not general TOML.
@@ -325,9 +326,14 @@ fn config_device() -> String {
     config_value("device").unwrap_or_default()
 }
 
+/// Input device pick (`input_device = "<substring>"`), same semantics.
+fn config_input_device() -> String {
+    config_value("input_device").unwrap_or_default()
+}
+
 /// Rewrite the config with the panel's picks. Known keys are replaced, any
 /// other lines preserved; no device means "follow the Windows default".
-fn write_user_config(device: Option<&str>, mode: &str, buffer: i32) {
+fn write_user_config(device: Option<&str>, input: Option<&str>, mode: &str, buffer: i32) {
     let Some(profile) = std::env::var_os("USERPROFILE") else { return };
     let mut path = std::path::PathBuf::from(profile);
     path.push("RustASIO.toml");
@@ -336,12 +342,16 @@ fn write_user_config(device: Option<&str>, mode: &str, buffer: i32) {
     if let Some(d) = device {
         lines.push(format!("device = \"{d}\""));
     }
+    if let Some(i) = input {
+        lines.push(format!("input_device = \"{i}\""));
+    }
     for line in existing.lines() {
         let t = line.trim();
         if !t.is_empty()
             && !t.starts_with("mode")
             && !t.starts_with("buffer")
             && !t.starts_with("device")
+            && !t.starts_with("input_device")
         {
             lines.push(line.to_string());
         }
@@ -429,9 +439,14 @@ unsafe extern "system" fn drv_init(_this: *mut Driver, _sys_handle: *mut c_void)
 fn run_probe() -> Result<(), i32> {
     let mode = config_mode();
     let device = config_device();
+    let input = config_input_device();
     wasapi::set_device_filter(&device);
+    wasapi::set_input_filter(&input);
     if let Ok(mut d) = CONFIG_DEVICE_USED.lock() {
         *d = device;
+    }
+    if let Ok(mut i) = CONFIG_INPUT_USED.lock() {
+        *i = input;
     }
     match wasapi::probe(mode) {
         Ok(info) => {
@@ -463,7 +478,11 @@ fn refresh_probe_if_reconfigured(d: &Driver) {
     let device_changed = CONFIG_DEVICE_USED
         .lock()
         .map(|used| *used != config_device())
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || CONFIG_INPUT_USED
+            .lock()
+            .map(|used| *used != config_input_device())
+            .unwrap_or(false);
     if engine_of(d).is_none()
         && (config_mode() as u32 != CONFIG_MODE_USED.load(Ordering::Acquire) || device_changed)
     {
@@ -825,6 +844,7 @@ unsafe extern "system" fn drv_create_buffers(
     let msg = SendMsgPtr(cbs.asio_message);
     let base_mode = config_mode();
     let base_device = config_device();
+    let base_input = config_input_device();
     let base_buffer = preferred_frames(PERIOD_FRAMES.load(Ordering::Acquire) as i32);
     std::thread::spawn(move || {
         let mut ticks = 0u32;
@@ -840,6 +860,7 @@ unsafe extern "system" fn drv_create_buffers(
             let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
             if config_mode() != base_mode
                 || config_device() != base_device
+                || config_input_device() != base_input
                 || preferred_frames(period) != base_buffer
             {
                 if watcher_stop.load(Ordering::Acquire) {
@@ -926,7 +947,9 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
          live (the driver asks the host to reopen it)."
     );
     let outputs = wasapi::render_device_names();
+    let inputs = wasapi::capture_device_names();
     let cur_device = config_device();
+    let cur_input = config_input_device();
     let cur_mode = config_mode();
     let cur_buffer = preferred_frames(period);
     // Own thread: a blocking panel on the host's UI thread freezes the DAW
@@ -934,7 +957,9 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     // carries only owned data — never the driver pointer. DllCanUnloadNow
     // reports busy while PANEL_OPEN so the DLL can't unload beneath it.
     std::thread::spawn(move || {
-        panel::show(&text, outputs, period, &cur_device, cur_mode, cur_buffer);
+        panel::show(
+            &text, outputs, inputs, period, &cur_device, &cur_input, cur_mode, cur_buffer,
+        );
         PANEL_OPEN.store(false, Ordering::Release);
     });
     ASE_OK

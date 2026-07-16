@@ -424,38 +424,40 @@ unsafe fn selected_render_device() -> Result<*mut c_void, HRESULT> {
     default_render_device()
 }
 
-/// Friendly names of all active render endpoints — panel display, so the
-/// user can see what strings the `device` config key can match.
-pub fn render_device_names() -> Vec<String> {
-    unsafe {
-        let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
-        let owns_com = hr == 0;
-        let mut names = Vec::new();
-        if let Ok(enumerator) = make_enumerator() {
-            let mut coll: *mut c_void = std::ptr::null_mut();
-            let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
-                E_RENDER, DEVICE_STATE_ACTIVE, &mut coll);
-            release(enumerator);
-            if hr >= 0 {
-                let mut count = 0u32;
-                com_call!(coll, IMMDeviceCollectionVtbl, GetCount, &mut count);
-                for i in 0..count {
-                    let mut dev: *mut c_void = std::ptr::null_mut();
-                    if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) >= 0 {
-                        if let Some(n) = device_friendly_name(dev) {
-                            names.push(n);
-                        }
-                        release(dev);
+/// Friendly names of all active endpoints of one flow — panel display, so
+/// the user can see what strings the device config keys can match.
+unsafe fn endpoint_names(flow: i32) -> Vec<String> {
+    let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
+    let owns_com = hr == 0;
+    let mut names = Vec::new();
+    if let Ok(enumerator) = make_enumerator() {
+        let mut coll: *mut c_void = std::ptr::null_mut();
+        let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
+            flow, DEVICE_STATE_ACTIVE, &mut coll);
+        release(enumerator);
+        if hr >= 0 {
+            let mut count = 0u32;
+            com_call!(coll, IMMDeviceCollectionVtbl, GetCount, &mut count);
+            for i in 0..count {
+                let mut dev: *mut c_void = std::ptr::null_mut();
+                if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) >= 0 {
+                    if let Some(n) = device_friendly_name(dev) {
+                        names.push(n);
                     }
+                    release(dev);
                 }
-                release(coll);
             }
+            release(coll);
         }
-        if owns_com {
-            CoUninitialize();
-        }
-        names
     }
+    if owns_com {
+        CoUninitialize();
+    }
+    names
+}
+
+pub fn render_device_names() -> Vec<String> {
+    unsafe { endpoint_names(E_RENDER) }
 }
 
 unsafe fn activate_client(device: *mut c_void) -> Result<*mut c_void, HRESULT> {
@@ -684,25 +686,65 @@ impl Drop for CaptureSession {
 /// out — the clock-mismatch that sank FlexASIO full duplex). Timer-driven:
 /// the render loop drains packets on its own schedule; same codec = same
 /// physical clock, so there is no drift to manage.
-unsafe fn open_capture(render_rate: u32) -> Result<CaptureSession, HRESULT> {
-    let mut enumerator: *mut c_void = std::ptr::null_mut();
-    let hr = CoCreateInstance(
-        &CLSID_MM_DEVICE_ENUMERATOR,
-        std::ptr::null_mut(),
-        CLSCTX_ALL,
-        &IID_IMM_DEVICE_ENUMERATOR,
-        &mut enumerator,
-    );
-    if hr < 0 {
-        return Err(hr);
+/// User input-device choice (`input_device = "<substring>"`), same semantics
+/// as the output filter: case-insensitive name match, empty = default mic.
+static INPUT_FILTER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn set_input_filter(filter: &str) {
+    if let Ok(mut f) = INPUT_FILTER.lock() {
+        *f = filter.to_string();
     }
+}
+
+/// Friendly names of all active capture endpoints — panel display.
+pub fn capture_device_names() -> Vec<String> {
+    unsafe { endpoint_names(E_CAPTURE) }
+}
+
+unsafe fn selected_capture_device() -> Result<*mut c_void, HRESULT> {
+    let filter = INPUT_FILTER.lock().map(|s| s.clone()).unwrap_or_default();
+    if !filter.is_empty() {
+        let needle = filter.to_lowercase();
+        if let Ok(enumerator) = make_enumerator() {
+            let mut coll: *mut c_void = std::ptr::null_mut();
+            let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
+                E_CAPTURE, DEVICE_STATE_ACTIVE, &mut coll);
+            release(enumerator);
+            if hr >= 0 {
+                let mut count = 0u32;
+                com_call!(coll, IMMDeviceCollectionVtbl, GetCount, &mut count);
+                for i in 0..count {
+                    let mut dev: *mut c_void = std::ptr::null_mut();
+                    if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) < 0 {
+                        continue;
+                    }
+                    if device_friendly_name(dev)
+                        .is_some_and(|n| n.to_lowercase().contains(&needle))
+                    {
+                        release(coll);
+                        return Ok(dev);
+                    }
+                    release(dev);
+                }
+                release(coll);
+            }
+        }
+    }
+    // No filter or no match: default capture endpoint.
+    let enumerator = make_enumerator()?;
     let mut device: *mut c_void = std::ptr::null_mut();
     let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, GetDefaultAudioEndpoint,
         E_CAPTURE, E_CONSOLE, &mut device);
     release(enumerator);
     if hr < 0 {
-        return Err(hr);
+        Err(hr)
+    } else {
+        Ok(device)
     }
+}
+
+unsafe fn open_capture(render_rate: u32) -> Result<CaptureSession, HRESULT> {
+    let device = selected_capture_device()?;
     let result = open_capture_on(device, render_rate);
     release(device);
     result

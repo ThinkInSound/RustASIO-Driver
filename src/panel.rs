@@ -34,9 +34,11 @@ const COLOR_BTNFACE: usize = 15;
 /// HWNDs stored as usize so the Mutex stays Send.
 struct State {
     device: usize,
+    input: usize,
     mode: usize,
     buffer: usize,
     names: Vec<String>,
+    input_names: Vec<String>,
     period: i32,
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -46,17 +48,23 @@ fn apply_from_controls() {
     let Some(Some(s)) = st.as_deref() else { return };
     unsafe {
         let di = SendMessageW(s.device as HWND, CB_GETCURSEL, 0, 0);
+        let ii = SendMessageW(s.input as HWND, CB_GETCURSEL, 0, 0);
         let mi = SendMessageW(s.mode as HWND, CB_GETCURSEL, 0, 0).clamp(0, 2) as usize;
         let bi = SendMessageW(s.buffer as HWND, CB_GETCURSEL, 0, 0).clamp(0, 2) as usize;
-        // index 0 = "(Windows default)" → drop the device key entirely
+        // index 0 = "(Windows default)" → drop the key entirely
         let device = if di > 0 {
             s.names.get(di as usize - 1).map(|s| s.as_str())
         } else {
             None
         };
+        let input = if ii > 0 {
+            s.input_names.get(ii as usize - 1).map(|s| s.as_str())
+        } else {
+            None
+        };
         let mode = ["auto", "exclusive", "shared"][mi];
         let buffer = s.period * [1, 2, 4][bi];
-        crate::write_user_config(device, mode, buffer);
+        crate::write_user_config(device, input, mode, buffer);
     }
 }
 
@@ -90,7 +98,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 
 /// Build, run, and tear down the panel. Blocks until the window closes —
 /// call from the dedicated panel thread only.
-pub fn show(status: &str, names: Vec<String>, period: i32, current_device: &str, current_mode: u8, current_buffer: i32) {
+#[allow(clippy::too_many_arguments)]
+pub fn show(
+    status: &str,
+    names: Vec<String>,
+    input_names: Vec<String>,
+    period: i32,
+    current_device: &str,
+    current_input: &str,
+    current_mode: u8,
+    current_buffer: i32,
+) {
     unsafe {
         let hinst = GetModuleHandleW(std::ptr::null());
         let class_name = wide("RustASIOPanel");
@@ -116,7 +134,7 @@ pub fn show(status: &str, names: Vec<String>, period: i32, current_device: &str,
             120,
             120,
             500,
-            430,
+            462,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
@@ -159,19 +177,19 @@ pub fn show(status: &str, names: Vec<String>, period: i32, current_device: &str,
             240,
             0,
         );
-        let l2 = mk("STATIC", "Mode", 0, 12, 220, 120, 20, 0);
-        let mode = mk(
+        let l_in = mk("STATIC", "Input device", 0, 12, 220, 120, 20, 0);
+        let input = mk(
             "COMBOBOX",
             "",
-            WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
             140,
             216,
             330,
-            140,
+            240,
             0,
         );
-        let l3 = mk("STATIC", "Buffer size", 0, 12, 252, 120, 20, 0);
-        let buffer = mk(
+        let l2 = mk("STATIC", "Mode", 0, 12, 252, 120, 20, 0);
+        let mode = mk(
             "COMBOBOX",
             "",
             WS_TABSTOP | CBS_DROPDOWNLIST as u32,
@@ -181,10 +199,23 @@ pub fn show(status: &str, names: Vec<String>, period: i32, current_device: &str,
             140,
             0,
         );
-        let b_ok = mk("BUTTON", "OK", WS_TABSTOP, 200, 300, 80, 26, IDC_OK);
-        let b_apply = mk("BUTTON", "Apply", WS_TABSTOP, 290, 300, 80, 26, IDC_APPLY);
-        let b_cancel = mk("BUTTON", "Cancel", WS_TABSTOP, 380, 300, 80, 26, IDC_CANCEL);
-        for h in [status_ctl, l1, device, l2, mode, l3, buffer, b_ok, b_apply, b_cancel] {
+        let l3 = mk("STATIC", "Buffer size", 0, 12, 284, 120, 20, 0);
+        let buffer = mk(
+            "COMBOBOX",
+            "",
+            WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+            140,
+            280,
+            330,
+            140,
+            0,
+        );
+        let b_ok = mk("BUTTON", "OK", WS_TABSTOP, 200, 332, 80, 26, IDC_OK);
+        let b_apply = mk("BUTTON", "Apply", WS_TABSTOP, 290, 332, 80, 26, IDC_APPLY);
+        let b_cancel = mk("BUTTON", "Cancel", WS_TABSTOP, 380, 332, 80, 26, IDC_CANCEL);
+        for h in [
+            status_ctl, l1, device, l_in, input, l2, mode, l3, buffer, b_ok, b_apply, b_cancel,
+        ] {
             set_font(h);
         }
 
@@ -202,6 +233,17 @@ pub fn show(status: &str, names: Vec<String>, period: i32, current_device: &str,
             }
         }
         SendMessageW(device, CB_SETCURSEL, dev_sel, 0);
+
+        add(input, "(Windows default)");
+        let mut in_sel = 0usize;
+        let in_needle = current_input.to_lowercase();
+        for (i, n) in input_names.iter().enumerate() {
+            add(input, n);
+            if !in_needle.is_empty() && n.to_lowercase().contains(&in_needle) {
+                in_sel = i + 1;
+            }
+        }
+        SendMessageW(input, CB_SETCURSEL, in_sel, 0);
 
         for m in ["auto (exclusive, shared fallback)", "exclusive", "shared"] {
             add(mode, m);
@@ -231,9 +273,11 @@ pub fn show(status: &str, names: Vec<String>, period: i32, current_device: &str,
         if let Ok(mut st) = STATE.lock() {
             *st = Some(State {
                 device: device as usize,
+                input: input as usize,
                 mode: mode as usize,
                 buffer: buffer as usize,
                 names,
+                input_names,
                 period,
             });
         }
