@@ -1,0 +1,4 @@
+# Static CRT: the DLL must load on machines without the VC++ redistributable
+# installed — a driver can't ask the user to chase VCRUNTIME140.dll.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
