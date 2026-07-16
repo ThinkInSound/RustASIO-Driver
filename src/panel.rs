@@ -129,12 +129,12 @@ pub fn show(
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
-            wide("RustASIO").as_ptr(),
+            wide("RustASIO by ThinkInSound").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
             120,
             120,
             500,
-            462,
+            384,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             hinst,
@@ -165,54 +165,54 @@ pub fn show(
             )
         };
 
-        let status_ctl = mk("STATIC", status, 0, 12, 10, 460, 168, 0);
-        let l1 = mk("STATIC", "Output device", 0, 12, 188, 120, 20, 0);
+        let status_ctl = mk("STATIC", status, 0, 12, 10, 460, 90, 0);
+        let l1 = mk("STATIC", "Output device", 0, 12, 110, 120, 20, 0);
         let device = mk(
             "COMBOBOX",
             "",
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
             140,
-            184,
+            106,
             330,
             240,
             0,
         );
-        let l_in = mk("STATIC", "Input device", 0, 12, 220, 120, 20, 0);
+        let l_in = mk("STATIC", "Input device", 0, 12, 142, 120, 20, 0);
         let input = mk(
             "COMBOBOX",
             "",
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
             140,
-            216,
+            138,
             330,
             240,
             0,
         );
-        let l2 = mk("STATIC", "Mode", 0, 12, 252, 120, 20, 0);
+        let l2 = mk("STATIC", "Mode", 0, 12, 174, 120, 20, 0);
         let mode = mk(
             "COMBOBOX",
             "",
             WS_TABSTOP | CBS_DROPDOWNLIST as u32,
             140,
-            248,
+            170,
             330,
             140,
             0,
         );
-        let l3 = mk("STATIC", "Buffer size", 0, 12, 284, 120, 20, 0);
+        let l3 = mk("STATIC", "Buffer size", 0, 12, 206, 120, 20, 0);
         let buffer = mk(
             "COMBOBOX",
             "",
             WS_TABSTOP | CBS_DROPDOWNLIST as u32,
             140,
-            280,
+            202,
             330,
             140,
             0,
         );
-        let b_ok = mk("BUTTON", "OK", WS_TABSTOP, 200, 332, 80, 26, IDC_OK);
-        let b_apply = mk("BUTTON", "Apply", WS_TABSTOP, 290, 332, 80, 26, IDC_APPLY);
-        let b_cancel = mk("BUTTON", "Cancel", WS_TABSTOP, 380, 332, 80, 26, IDC_CANCEL);
+        let b_ok = mk("BUTTON", "OK", WS_TABSTOP, 200, 254, 80, 26, IDC_OK);
+        let b_apply = mk("BUTTON", "Apply", WS_TABSTOP, 290, 254, 80, 26, IDC_APPLY);
+        let b_cancel = mk("BUTTON", "Cancel", WS_TABSTOP, 380, 254, 80, 26, IDC_CANCEL);
         for h in [
             status_ctl, l1, device, l_in, input, l2, mode, l3, buffer, b_ok, b_apply, b_cancel,
         ] {

@@ -944,7 +944,7 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
         .is_err()
     {
         // Already open — surface the existing window instead of stacking one.
-        let hwnd = FindWindowW(std::ptr::null(), wide("RustASIO").as_ptr());
+        let hwnd = FindWindowW(std::ptr::null(), wide("RustASIO by ThinkInSound").as_ptr());
         if !hwnd.is_null() {
             SetForegroundWindow(hwnd);
         }
@@ -964,33 +964,23 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
         )
     };
     let input = match (INPUT_AVAILABLE.load(Ordering::Acquire), input_live) {
-        (1, 1) => "capturing (default mic)".to_string(),
-        (1, s) if s < 0 => format!("open failed, HRESULT {:#010X}", s as u32),
-        (1, _) => "available (not opened by host)".to_string(),
-        (s, _) if s < 0 => format!(
-            "unavailable (HRESULT {:#010X}) — mic can't run at the output \
-             rate; set it to the same rate in mmsys.cpl",
-            s as u32
-        ),
+        (1, 1) => "capturing".to_string(),
+        (1, s) if s < 0 => format!("open failed ({:#010X})", s as u32),
+        (1, _) => "ready".to_string(),
+        (s, _) if s < 0 => format!("unavailable ({:#010X})", s as u32),
         _ => "unavailable".to_string(),
     };
     let mode = match MODE_RESOLVED.load(Ordering::Acquire) as u8 {
-        wasapi::MODE_EXCLUSIVE => "WASAPI exclusive (event-driven)",
-        _ => "WASAPI shared (IAudioClient3)",
+        wasapi::MODE_EXCLUSIVE => "WASAPI exclusive",
+        _ => "WASAPI shared",
     };
     let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
     let device = wasapi::device_name();
     let text = format!(
-        "RustASIO v0.1 (milestone 4)\n\nBound device: {device}\nMode: {mode}\n\
-         Sample rate: {rate} Hz\nBuffer: {buffer} (device period {period})\n\
+        "Device: {device}\n{mode} · {rate} Hz · {buffer}\n\
          Input: {input}\n\
-         Device timeouts: {underruns}\n\
-         Host deadline misses: {late} (should stay 0; grows = host too \
-         slow for this buffer)\n\
-         Input clock slips: {drift} (drift compensation, harmless)\n\
-         Input dry reads: {dry} (should stay 0 after warmup)\n\n\
-         OK/Apply write %USERPROFILE%\\RustASIO.toml; changes apply \
-         live (the driver asks the host to reopen it)."
+         Underruns {underruns} · Late {late} · Slips {drift} · Dry {dry}\n\n\
+         Changes apply live."
     );
     let outputs = wasapi::render_device_names();
     let inputs = wasapi::capture_device_names();
