@@ -288,6 +288,8 @@ static INPUT_AVAILABLE: AtomicI32 = AtomicI32::new(0);
 // The config mode the last successful probe ran with — a differing
 // config_mode() means the query surface is stale and needs a re-probe.
 static CONFIG_MODE_USED: AtomicU32 = AtomicU32::new(wasapi::MODE_AUTO as u32);
+// Same idea for the device key.
+static CONFIG_DEVICE_USED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// One value from %USERPROFILE%\RustASIO.toml — line-oriented on purpose,
 /// the config is two known keys, not general TOML.
@@ -314,6 +316,12 @@ fn config_mode() -> u8 {
         Some(v) if v.starts_with("shared") => wasapi::MODE_SHARED,
         _ => wasapi::MODE_AUTO,
     }
+}
+
+/// Output device pick (`device = "<substring>"`), matched case-insensitively
+/// against endpoint names (panel lists them). Missing/empty = Windows default.
+fn config_device() -> String {
+    config_value("device").unwrap_or_default()
 }
 
 /// Preferred ASIO buffer (`buffer = <frames>`), snapped to the nearest
@@ -395,6 +403,11 @@ unsafe extern "system" fn drv_init(_this: *mut Driver, _sys_handle: *mut c_void)
 /// surface (getBufferSize/getSampleRate/getChannels) reports.
 fn run_probe() -> Result<(), i32> {
     let mode = config_mode();
+    let device = config_device();
+    wasapi::set_device_filter(&device);
+    if let Ok(mut d) = CONFIG_DEVICE_USED.lock() {
+        *d = device;
+    }
     match wasapi::probe(mode) {
         Ok(info) => {
             SAMPLE_RATE_BITS.store((info.rate as f64).to_bits(), Ordering::Release);
@@ -422,8 +435,12 @@ fn run_probe() -> Result<(), i32> {
 /// key changed meanwhile, the published period/rate belong to the old mode.
 /// Only safe with no engine — probing can open the device exclusively.
 fn refresh_probe_if_reconfigured(d: &Driver) {
+    let device_changed = CONFIG_DEVICE_USED
+        .lock()
+        .map(|used| *used != config_device())
+        .unwrap_or(false);
     if engine_of(d).is_none()
-        && config_mode() as u32 != CONFIG_MODE_USED.load(Ordering::Acquire)
+        && (config_mode() as u32 != CONFIG_MODE_USED.load(Ordering::Acquire) || device_changed)
     {
         let _ = run_probe(); // failure keeps the previous published values
     }
@@ -766,6 +783,7 @@ unsafe extern "system" fn drv_create_buffers(
     // Detached + signal-only teardown, same rule as the engine thread.
     let msg = SendMsgPtr(cbs.asio_message);
     let base_mode = config_mode();
+    let base_device = config_device();
     let base_buffer = preferred_frames(PERIOD_FRAMES.load(Ordering::Acquire) as i32);
     std::thread::spawn(move || {
         let mut ticks = 0u32;
@@ -779,7 +797,10 @@ unsafe extern "system" fn drv_create_buffers(
                 continue; // stay killable at 250 ms, hit the disk only at 1 s
             }
             let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
-            if config_mode() != base_mode || preferred_frames(period) != base_buffer {
+            if config_mode() != base_mode
+                || config_device() != base_device
+                || preferred_frames(period) != base_buffer
+            {
                 if watcher_stop.load(Ordering::Acquire) {
                     return; // engine died while we read the config
                 }
@@ -855,9 +876,16 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     };
     let period = PERIOD_FRAMES.load(Ordering::Acquire);
     let device = wasapi::device_name();
+    let outputs = wasapi::render_device_names();
+    let outputs = if outputs.is_empty() {
+        "(none found)".to_string()
+    } else {
+        outputs.join("\n  ")
+    };
     let text = format!(
-        "RustASIO v0.1 (milestone 4)\n\nDevice: {device} (Windows default \
-         output — change it in Sound settings)\nMode: {mode}\n\
+        "RustASIO v0.1 (milestone 4)\n\nDevice: {device}\n\
+         Available outputs (pick with device = \"<part of name>\"):\n  {outputs}\n\
+         Mode: {mode}\n\
          Sample rate: {rate} Hz\nBuffer: {buffer} (device period {period})\n\
          Input: {input}\n\
          Device timeouts: {underruns}\n\

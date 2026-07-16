@@ -171,11 +171,21 @@ struct IUnknownPrefix {
 #[repr(C)]
 struct IMMDeviceEnumeratorVtbl {
     iunk: IUnknownPrefix,
-    EnumAudioEndpoints: Unused,
+    EnumAudioEndpoints:
+        unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> HRESULT,
     GetDefaultAudioEndpoint:
         unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> HRESULT,
     // remaining slots unused
 }
+
+#[repr(C)]
+struct IMMDeviceCollectionVtbl {
+    iunk: IUnknownPrefix,
+    GetCount: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
+    Item: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT,
+}
+
+const DEVICE_STATE_ACTIVE: u32 = 1;
 
 #[repr(C)]
 struct IMMDeviceVtbl {
@@ -337,7 +347,7 @@ impl Drop for Session {
     }
 }
 
-unsafe fn default_render_device() -> Result<*mut c_void, HRESULT> {
+unsafe fn make_enumerator() -> Result<*mut c_void, HRESULT> {
     let mut enumerator: *mut c_void = std::ptr::null_mut();
     let hr = CoCreateInstance(
         &CLSID_MM_DEVICE_ENUMERATOR,
@@ -347,8 +357,14 @@ unsafe fn default_render_device() -> Result<*mut c_void, HRESULT> {
         &mut enumerator,
     );
     if hr < 0 {
-        return Err(hr);
+        Err(hr)
+    } else {
+        Ok(enumerator)
     }
+}
+
+unsafe fn default_render_device() -> Result<*mut c_void, HRESULT> {
+    let enumerator = make_enumerator()?;
     let mut device: *mut c_void = std::ptr::null_mut();
     let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, GetDefaultAudioEndpoint,
         E_RENDER, E_CONSOLE, &mut device);
@@ -357,6 +373,88 @@ unsafe fn default_render_device() -> Result<*mut c_void, HRESULT> {
         Err(hr)
     } else {
         Ok(device)
+    }
+}
+
+/// User device choice (`device = "<substring>"` in the config): matched
+/// case-insensitively against endpoint friendly names. Empty = follow the
+/// Windows default output.
+static DEVICE_FILTER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+pub fn set_device_filter(filter: &str) {
+    if let Ok(mut f) = DEVICE_FILTER.lock() {
+        *f = filter.to_string();
+    }
+}
+
+/// The render endpoint streams open on: the first ACTIVE endpoint whose name
+/// contains the configured filter, or the Windows default when the filter is
+/// empty or matches nothing (the panel shows what actually bound).
+unsafe fn selected_render_device() -> Result<*mut c_void, HRESULT> {
+    let filter = DEVICE_FILTER
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    if filter.is_empty() {
+        return default_render_device();
+    }
+    let needle = filter.to_lowercase();
+    let enumerator = make_enumerator()?;
+    let mut coll: *mut c_void = std::ptr::null_mut();
+    let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
+        E_RENDER, DEVICE_STATE_ACTIVE, &mut coll);
+    release(enumerator);
+    if hr < 0 {
+        return default_render_device();
+    }
+    let mut count = 0u32;
+    com_call!(coll, IMMDeviceCollectionVtbl, GetCount, &mut count);
+    for i in 0..count {
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) < 0 {
+            continue;
+        }
+        if device_friendly_name(dev).is_some_and(|n| n.to_lowercase().contains(&needle)) {
+            release(coll);
+            return Ok(dev);
+        }
+        release(dev);
+    }
+    release(coll);
+    default_render_device()
+}
+
+/// Friendly names of all active render endpoints — panel display, so the
+/// user can see what strings the `device` config key can match.
+pub fn render_device_names() -> Vec<String> {
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
+        let owns_com = hr == 0;
+        let mut names = Vec::new();
+        if let Ok(enumerator) = make_enumerator() {
+            let mut coll: *mut c_void = std::ptr::null_mut();
+            let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
+                E_RENDER, DEVICE_STATE_ACTIVE, &mut coll);
+            release(enumerator);
+            if hr >= 0 {
+                let mut count = 0u32;
+                com_call!(coll, IMMDeviceCollectionVtbl, GetCount, &mut count);
+                for i in 0..count {
+                    let mut dev: *mut c_void = std::ptr::null_mut();
+                    if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) >= 0 {
+                        if let Some(n) = device_friendly_name(dev) {
+                            names.push(n);
+                        }
+                        release(dev);
+                    }
+                }
+                release(coll);
+            }
+        }
+        if owns_com {
+            CoUninitialize();
+        }
+        names
     }
 }
 
@@ -422,7 +520,7 @@ unsafe fn finish_session(
 
 /// Shared mode at the IAudioClient3 engine period (pinned when legal).
 unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
-    let device = default_render_device()?;
+    let device = selected_render_device()?;
     let client = activate_client(device);
     release(device);
     let client = client?;
@@ -473,7 +571,7 @@ unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
 /// Exclusive mode at the device minimum period, event-driven. Handles the
 /// BUFFER_SIZE_NOT_ALIGNED dance (fresh IAudioClient, aligned period).
 unsafe fn open_exclusive(want_period: Option<u32>) -> Result<Session, HRESULT> {
-    let device = default_render_device()?;
+    let device = selected_render_device()?;
     let result = open_exclusive_on(device, want_period);
     release(device);
     result
@@ -846,30 +944,33 @@ pub fn device_name() -> String {
         .unwrap_or_default()
 }
 
-unsafe fn read_default_render_name() -> Option<String> {
-    let device = default_render_device().ok()?;
+unsafe fn device_friendly_name(device: *mut c_void) -> Option<String> {
     let mut store: *mut c_void = std::ptr::null_mut();
     let hr = com_call!(device, IMMDeviceVtbl, OpenPropertyStore, 0 /* STGM_READ */, &mut store);
-    let name = if hr >= 0 {
-        let mut pv = PropVariant { vt: 0, r1: 0, r2: 0, r3: 0, data: [0; 2] };
-        let hr = com_call!(store, IPropertyStoreVtbl, GetValue, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv);
-        let n = if hr >= 0 && pv.vt == VT_LPWSTR && pv.data[0] != 0 {
-            let pwsz = pv.data[0] as *const u16;
-            let mut len = 0usize;
-            while *pwsz.add(len) != 0 {
-                len += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(pwsz, len));
-            CoTaskMemFree(pwsz as *const c_void);
-            Some(s)
-        } else {
-            None
-        };
-        release(store);
-        n
+    if hr < 0 {
+        return None;
+    }
+    let mut pv = PropVariant { vt: 0, r1: 0, r2: 0, r3: 0, data: [0; 2] };
+    let hr = com_call!(store, IPropertyStoreVtbl, GetValue, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv);
+    let name = if hr >= 0 && pv.vt == VT_LPWSTR && pv.data[0] != 0 {
+        let pwsz = pv.data[0] as *const u16;
+        let mut len = 0usize;
+        while *pwsz.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(pwsz, len));
+        CoTaskMemFree(pwsz as *const c_void);
+        Some(s)
     } else {
         None
     };
+    release(store);
+    name
+}
+
+unsafe fn read_selected_render_name() -> Option<String> {
+    let device = selected_render_device().ok()?;
+    let name = device_friendly_name(device);
     release(device);
     name
 }
@@ -893,7 +994,7 @@ pub fn probe(mode: u8) -> Result<DeviceInfo, HRESULT> {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr == 0; // S_OK means we balance with CoUninitialize
         if let Ok(mut n) = DEVICE_NAME.lock() {
-            *n = read_default_render_name().unwrap_or_default();
+            *n = read_selected_render_name().unwrap_or_default();
         }
         let result = open_mode(mode, None).map(|s| DeviceInfo {
             rate: s.rate,
