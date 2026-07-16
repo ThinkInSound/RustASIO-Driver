@@ -217,8 +217,8 @@ struct Engine {
     storage: Arc<Vec<Box<[f32]>>>, // shared with the thread — see rule above
     /// [L half0, L half1, R half0, R half1] pointers into `storage`
     asio_bufs: [*const f32; 4],
-    /// input channels, same layout; null when the host opened none
-    asio_in_bufs: [*const f32; 4],
+    /// host-opened input channels, each mapped to its device channel
+    asio_in_maps: Arc<Vec<wasapi::InputMap>>,
     with_input: bool,
     input_state: Arc<AtomicI32>,
     ring_drops: Arc<AtomicU64>,
@@ -286,6 +286,10 @@ static LAST_HR: AtomicI32 = AtomicI32::new(0);
 static MODE_RESOLVED: AtomicU32 = AtomicU32::new(wasapi::MODE_SHARED as u32);
 // 0 = no input, 1 = mic usable at the render rate, negative = probe HRESULT
 static INPUT_AVAILABLE: AtomicI32 = AtomicI32::new(0);
+// Channel count of the capture endpoint the probe opened (0 = none). Every
+// device channel is exposed as its own ASIO input so hosts pick channels in
+// their own UI (Model 12: the mic isn't on channels 1/2).
+static INPUT_CHANNELS: AtomicU32 = AtomicU32::new(0);
 // The config mode the last successful probe ran with — a differing
 // config_mode() means the query surface is stale and needs a re-probe.
 static CONFIG_MODE_USED: AtomicU32 = AtomicU32::new(wasapi::MODE_AUTO as u32);
@@ -469,11 +473,18 @@ fn run_probe() -> Result<(), i32> {
             CONFIG_MODE_USED.store(mode as u32, Ordering::Release);
             INPUT_AVAILABLE.store(
                 if input_disabled() {
+                    INPUT_CHANNELS.store(0, Ordering::Release);
                     0 // user turned inputs off: hosts see an output-only driver
                 } else {
                     match wasapi::probe_input(info.rate) {
-                        Ok(()) => 1,
-                        Err(hr) => hr.min(-1),
+                        Ok(ch) => {
+                            INPUT_CHANNELS.store(ch as u32, Ordering::Release);
+                            1
+                        }
+                        Err(hr) => {
+                            INPUT_CHANNELS.store(0, Ordering::Release);
+                            hr.min(-1)
+                        }
                     }
                 },
                 Ordering::Release,
@@ -568,7 +579,7 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
         buffer_switch: e.buffer_switch.0,
         asio_message: e.asio_message.0,
         asio_bufs: e.asio_bufs,
-        asio_in_bufs: e.asio_in_bufs,
+        asio_in_maps: e.asio_in_maps.clone(),
         with_input: e.with_input,
         input_state: e.input_state.clone(),
         ring_drops: e.ring_drops.clone(),
@@ -624,7 +635,11 @@ unsafe extern "system" fn drv_get_channels(
     num_inputs: *mut i32,
     num_outputs: *mut i32,
 ) -> AsioError {
-    *num_inputs = if INPUT_AVAILABLE.load(Ordering::Acquire) == 1 { 2 } else { 0 };
+    *num_inputs = if INPUT_AVAILABLE.load(Ordering::Acquire) == 1 {
+        INPUT_CHANNELS.load(Ordering::Acquire) as i32
+    } else {
+        0
+    };
     *num_outputs = 2;
     ASE_OK
 }
@@ -800,23 +815,29 @@ unsafe extern "system" fn drv_get_channel_info(
     info: *mut AsioChannelInfo,
 ) -> AsioError {
     let info = &mut *info;
-    if info.channel < 0 || info.channel > 1 {
-        return ASE_INVALID_PARAMETER;
-    }
-    if info.is_input != 0 && INPUT_AVAILABLE.load(Ordering::Acquire) != 1 {
+    if info.is_input != 0 {
+        if INPUT_AVAILABLE.load(Ordering::Acquire) != 1
+            || info.channel < 0
+            || info.channel >= INPUT_CHANNELS.load(Ordering::Acquire) as i32
+        {
+            return ASE_INVALID_PARAMETER;
+        }
+    } else if info.channel < 0 || info.channel > 1 {
         return ASE_INVALID_PARAMETER;
     }
     info.is_active = 0;
     info.channel_group = 0;
     info.sample_type = ASIOST_FLOAT32_LSB;
     info.name = [0; 32];
-    let name = match (info.is_input != 0, info.channel) {
-        (false, 0) => "Out L",
-        (false, _) => "Out R",
-        (true, 0) => "In L",
-        (true, _) => "In R",
+    // Device channel numbers, 1-based, matching how mixers label them.
+    let name = if info.is_input != 0 {
+        format!("In {}", info.channel + 1)
+    } else if info.channel == 0 {
+        "Out L".to_string()
+    } else {
+        "Out R".to_string()
     };
-    put_cstr(info.name.as_mut_ptr(), name, 32);
+    put_cstr(info.name.as_mut_ptr(), &name, 32);
     ASE_OK
 }
 
@@ -830,7 +851,11 @@ unsafe extern "system" fn drv_create_buffers(
     if buffer_infos.is_null() || callbacks.is_null() {
         return ASE_INVALID_PARAMETER;
     }
-    if num_channels < 1 || num_channels > 4 || !(1..=8192).contains(&buffer_size) {
+    let in_channels = INPUT_CHANNELS.load(Ordering::Acquire) as i32;
+    if num_channels < 1
+        || num_channels as i64 > 2 + in_channels as i64
+        || !(1..=8192).contains(&buffer_size)
+    {
         return ASE_INVALID_PARAMETER;
     }
     refresh_probe_if_reconfigured(&*this); // before taking the engine lock
@@ -845,30 +870,40 @@ unsafe extern "system" fn drv_create_buffers(
     let input_ok = INPUT_AVAILABLE.load(Ordering::Acquire) == 1;
     let infos =
         std::slice::from_raw_parts_mut(buffer_infos as *mut AsioBufferInfo, num_channels as usize);
-    let mut storage: Vec<Box<[f32]>> = Vec::with_capacity(10);
+    let mut storage: Vec<Box<[f32]>> = Vec::with_capacity(2 * num_channels as usize + 4);
     let mut asio_bufs: [*const f32; 4] = [std::ptr::null(); 4];
-    let mut asio_in_bufs: [*const f32; 4] = [std::ptr::null(); 4];
-    let mut with_input = false;
+    let mut in_maps: Vec<wasapi::InputMap> = Vec::new();
     for info in infos.iter_mut() {
-        if info.channel_num < 0 || info.channel_num > 1 {
-            return ASE_INVALID_PARAMETER; // channels 0/1 per direction only
-        }
-        if info.is_input != 0 && !input_ok {
-            return ASE_INVALID_PARAMETER;
-        }
-        let table = if info.is_input != 0 {
-            with_input = true;
-            &mut asio_in_bufs
+        if info.is_input != 0 {
+            // Any device channel the probe reported is fair game — hosts
+            // pick the ones they want (Model 12: the mic isn't on 1/2).
+            if !input_ok || info.channel_num < 0 || info.channel_num >= in_channels {
+                return ASE_INVALID_PARAMETER;
+            }
+            let mut halves: [*const f32; 2] = [std::ptr::null(); 2];
+            for (half, slot) in info.buffers.iter_mut().enumerate() {
+                let mut buf = vec![0f32; buffer_size as usize].into_boxed_slice();
+                *slot = buf.as_mut_ptr() as *mut c_void;
+                halves[half] = buf.as_ptr();
+                storage.push(buf);
+            }
+            in_maps.push(wasapi::InputMap {
+                dev_ch: info.channel_num as usize,
+                halves,
+            });
         } else {
-            &mut asio_bufs
-        };
-        for (half, slot) in info.buffers.iter_mut().enumerate() {
-            let mut buf = vec![0f32; buffer_size as usize].into_boxed_slice();
-            *slot = buf.as_mut_ptr() as *mut c_void;
-            table[info.channel_num as usize * 2 + half] = buf.as_ptr();
-            storage.push(buf);
+            if info.channel_num < 0 || info.channel_num > 1 {
+                return ASE_INVALID_PARAMETER; // stereo out only (endpoint width)
+            }
+            for (half, slot) in info.buffers.iter_mut().enumerate() {
+                let mut buf = vec![0f32; buffer_size as usize].into_boxed_slice();
+                *slot = buf.as_mut_ptr() as *mut c_void;
+                asio_bufs[info.channel_num as usize * 2 + half] = buf.as_ptr();
+                storage.push(buf);
+            }
         }
     }
+    let with_input = !in_maps.is_empty();
     // Host may open a single output channel; feed the other side silence.
     // (Missing input channels stay null — the render loop skips them.)
     for pair in [0usize, 2] {
@@ -886,7 +921,7 @@ unsafe extern "system" fn drv_create_buffers(
     *eng = Some(Engine {
         storage: Arc::new(storage),
         asio_bufs,
-        asio_in_bufs,
+        asio_in_maps: Arc::new(in_maps),
         with_input,
         input_state: Arc::new(AtomicI32::new(0)),
         ring_drops: Arc::new(AtomicU64::new(0)),

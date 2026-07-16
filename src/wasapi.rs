@@ -916,53 +916,77 @@ unsafe fn open_capture_on(device: *mut c_void, render_rate: u32) -> Result<Captu
 
 /// Fixed-size stereo FIFO between capture packets and ASIO buffers.
 /// Single-threaded (render loop only) — no locks needed.
+/// One host-opened ASIO input channel: which device channel feeds it and
+/// the two half-buffer pointers the host reads.
+#[derive(Clone, Copy)]
+pub struct InputMap {
+    pub dev_ch: usize,
+    pub halves: [*const f32; 2],
+}
+
+/// Fixed-size N-channel frame FIFO between capture packets and ASIO buffers.
+/// Single-threaded (render loop only) — no locks, no allocation after new().
 struct Ring {
-    l: Vec<f32>,
-    r: Vec<f32>,
-    head: usize,
-    len: usize,
-    last: (f32, f32),
+    data: Vec<f32>, // cap_frames × ch, interleaved
+    last: Vec<f32>, // newest frame, for dup_last slips
+    ch: usize,
+    cap_frames: usize,
+    head: usize, // frame index of the oldest frame
+    len: usize,  // frames stored
 }
 
 impl Ring {
-    fn new(capacity: usize) -> Self {
+    fn new(cap_frames: usize, ch: usize) -> Self {
         Ring {
-            l: vec![0.0; capacity],
-            r: vec![0.0; capacity],
+            data: vec![0.0; cap_frames * ch],
+            last: vec![0.0; ch],
+            ch,
+            cap_frames,
             head: 0,
             len: 0,
-            last: (0.0, 0.0),
         }
     }
-    fn push(&mut self, l: f32, r: f32) {
-        let cap = self.l.len();
-        if self.len == cap {
-            self.head = (self.head + 1) % cap; // overwrite oldest on overflow
+    /// Claim the tail frame slot (evicting the oldest when full); returns the
+    /// frame's start index into `data`.
+    fn claim_tail(&mut self) -> usize {
+        if self.len == self.cap_frames {
+            self.head = (self.head + 1) % self.cap_frames; // overwrite oldest
             self.len -= 1;
         }
-        let tail = (self.head + self.len) % cap;
-        self.l[tail] = l;
-        self.r[tail] = r;
+        let tail = (self.head + self.len) % self.cap_frames;
         self.len += 1;
-        self.last = (l, r);
+        tail * self.ch
     }
-    /// Slip one frame upward by repeating the newest sample.
+    fn push_silence(&mut self) {
+        let s = self.claim_tail();
+        self.data[s..s + self.ch].fill(0.0);
+    }
+    /// Slip one frame upward by repeating the newest frame.
     fn dup_last(&mut self) {
-        let (l, r) = self.last;
-        self.push(l, r);
+        let s = self.claim_tail();
+        for c in 0..self.ch {
+            self.data[s + c] = self.last[c];
+        }
     }
-    fn pop(&mut self) -> Option<(f32, f32)> {
+    /// Pop the oldest frame; returns its start index into `data` (contents
+    /// stay valid until the next claim), or None when dry.
+    fn pop_start(&mut self) -> Option<usize> {
         if self.len == 0 {
             return None;
         }
-        let v = (self.l[self.head], self.r[self.head]);
-        self.head = (self.head + 1) % self.l.len();
+        let s = self.head * self.ch;
+        self.head = (self.head + 1) % self.cap_frames;
         self.len -= 1;
-        Some(v)
+        Some(s)
+    }
+    fn pop_drop(&mut self) {
+        let _ = self.pop_start();
     }
 }
 
 /// Move every pending capture packet into the ring, converting to f32.
+/// Every device channel is kept — the fill stage routes whichever ones the
+/// host opened.
 unsafe fn drain_capture(cap: &CaptureSession, ring: &mut Ring) {
     let ch = cap.channels as usize;
     // Hard iteration cap: a power-managed device can report a pending packet
@@ -990,42 +1014,43 @@ unsafe fn drain_capture(cap: &CaptureSession, ring: &mut Ring) {
         }
         const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
         let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT != 0;
+        let keep = ch.min(ring.ch);
         for i in 0..frames as usize {
-            let (l, r) = if silent {
-                (0.0, 0.0)
-            } else {
-                match cap.fmt {
-                    SampleFmt::F32 => {
-                        let s = data as *const f32;
-                        let l = *s.add(i * ch);
-                        (l, if ch > 1 { *s.add(i * ch + 1) } else { l })
+            let s = ring.claim_tail();
+            for c in 0..keep {
+                let v = if silent {
+                    0.0
+                } else {
+                    match cap.fmt {
+                        SampleFmt::F32 => *(data as *const f32).add(i * ch + c),
+                        SampleFmt::I24In32 => {
+                            (*(data as *const i32).add(i * ch + c) >> 8) as f32 / 8_388_607.0
+                        }
+                        SampleFmt::I16 => {
+                            *(data as *const i16).add(i * ch + c) as f32 / 32_767.0
+                        }
                     }
-                    SampleFmt::I24In32 => {
-                        let s = data as *const i32;
-                        let c = |v: i32| (v >> 8) as f32 / 8_388_607.0;
-                        let l = c(*s.add(i * ch));
-                        (l, if ch > 1 { c(*s.add(i * ch + 1)) } else { l })
-                    }
-                    SampleFmt::I16 => {
-                        let s = data as *const i16;
-                        let c = |v: i16| v as f32 / 32_767.0;
-                        let l = c(*s.add(i * ch));
-                        (l, if ch > 1 { c(*s.add(i * ch + 1)) } else { l })
-                    }
-                }
-            };
-            ring.push(l, r);
+                };
+                ring.data[s + c] = v;
+            }
+            for c in keep..ring.ch {
+                ring.data[s + c] = 0.0;
+            }
+            for c in 0..ring.ch {
+                ring.last[c] = ring.data[s + c];
+            }
         }
         com_call!(cap.capture, IAudioCaptureClientVtbl, ReleaseBuffer, frames);
     }
 }
 
-/// Discovery for getChannels(): can the mic run at the render rate?
-pub fn probe_input(render_rate: u32) -> Result<(), HRESULT> {
+/// Discovery for getChannels(): can the capture device run at the render
+/// rate, and with how many channels?
+pub fn probe_input(render_rate: u32) -> Result<u16, HRESULT> {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr == 0;
-        let result = open_capture(render_rate).map(|_| ());
+        let result = open_capture(render_rate).map(|c| c.channels);
         if owns_com {
             CoUninitialize();
         }
@@ -1204,8 +1229,8 @@ pub struct RenderParams {
     pub asio_message: unsafe extern "system" fn(i32, i32, *mut c_void, *mut f64) -> i32,
     /// (left half0, left half1, right half0, right half1) raw ASIO buffers
     pub asio_bufs: [*const f32; 4],
-    /// same layout for input channels; null pointers when host opened none
-    pub asio_in_bufs: [*const f32; 4],
+    /// host-opened ASIO input channels, each mapped to a device channel
+    pub asio_in_maps: Arc<Vec<InputMap>>,
     pub with_input: bool,
     /// 0 = off, 1 = capturing, negative = capture open HRESULT
     pub input_state: Arc<AtomicI32>,
@@ -1238,34 +1263,34 @@ impl Drop for OwnedEvent {
     }
 }
 
-/// Drift-adjust the ring and pop one ASIO buffer into the input half.
-/// Render thread only — the ring is single-owner.
+/// Drift-adjust the ring and pop one ASIO buffer into every host-opened
+/// input channel. Render thread only — the ring is single-owner.
 unsafe fn fill_asio_inputs(p: &RenderParams, ring: &mut Ring, index: i32, ring_hi: usize) {
     // Drift compensation: a fast capture clock creeps the fill level up, a
     // slow one bleeds it down. Slip at most one frame per switch to hold the
     // window.
     if ring.len > ring_hi {
-        ring.pop();
+        ring.pop_drop();
         p.ring_drops.fetch_add(1, Ordering::AcqRel);
     } else if ring.len < p.asio_frames.max(64) as usize / 2 {
         ring.dup_last();
         p.ring_drops.fetch_add(1, Ordering::AcqRel);
     }
-    let in_l = p.asio_in_bufs[index as usize] as *mut f32;
-    let in_r = p.asio_in_bufs[2 + index as usize] as *mut f32;
+    let half = index as usize;
     for i in 0..p.asio_frames as usize {
-        let (l, r) = match ring.pop() {
-            Some(v) => v,
+        match ring.pop_start() {
+            Some(s) => {
+                for m in p.asio_in_maps.iter() {
+                    let v = if m.dev_ch < ring.ch { ring.data[s + m.dev_ch] } else { 0.0 };
+                    *(m.halves[half] as *mut f32).add(i) = v;
+                }
+            }
             None => {
                 p.ring_dry.fetch_add(1, Ordering::AcqRel);
-                (0.0, 0.0)
+                for m in p.asio_in_maps.iter() {
+                    *(m.halves[half] as *mut f32).add(i) = 0.0;
+                }
             }
-        };
-        if !in_l.is_null() {
-            *in_l.add(i) = l;
-        }
-        if !in_r.is_null() {
-            *in_r.add(i) = r;
         }
     }
 }
@@ -1381,17 +1406,10 @@ pub fn run_render(p: RenderParams) {
         // Ring geometry scales with the ASIO buffer: inputs are consumed in
         // asio_frames bursts, so priming and watermarks must too.
         let asio_usz = p.asio_frames.max(64) as usize;
-        let mut ring = Ring::new(8 * asio_usz);
         let capture = if p.with_input {
             match open_capture(session.rate) {
                 Ok(c) => {
                     p.input_state.store(1, Ordering::Release);
-                    // Prime with silence: capture packets arrive in ~10 ms
-                    // bursts while the render loop pops every period, so the
-                    // fill level needs headroom to never bottom out.
-                    for _ in 0..2 * asio_usz {
-                        ring.push(0.0, 0.0);
-                    }
                     Some(c)
                 }
                 Err(hr) => {
@@ -1402,6 +1420,17 @@ pub fn run_render(p: RenderParams) {
         } else {
             None
         };
+        // Ring geometry follows the capture session's real channel count.
+        let ring_ch = capture.as_ref().map_or(1, |c| (c.channels as usize).max(1));
+        let mut ring = Ring::new(8 * asio_usz, ring_ch);
+        if capture.is_some() {
+            // Prime with silence: capture packets arrive in ~10 ms bursts
+            // while the render loop pops every period, so the fill level
+            // needs headroom to never bottom out.
+            for _ in 0..2 * asio_usz {
+                ring.push_silence();
+            }
+        }
         // Capture and render clocks are never exactly the same rate in
         // practice (learned live: monitoring turned crackly after minutes as
         // the ring walked to a boundary). Keep the fill level in a window by
@@ -1731,5 +1760,71 @@ pub fn run_render(p: RenderParams) {
             CoUninitialize();
         }
         p.thread_alive.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Ring;
+
+    #[test]
+    fn ring_frames_come_back_in_order_per_channel() {
+        let mut r = Ring::new(4, 3);
+        for f in 0..3 {
+            let s = r.claim_tail();
+            for c in 0..3 {
+                r.data[s + c] = (f * 10 + c) as f32;
+            }
+            for c in 0..3 {
+                r.last[c] = r.data[s + c];
+            }
+        }
+        for f in 0..3 {
+            let s = r.pop_start().expect("frame");
+            for c in 0..3 {
+                assert_eq!(r.data[s + c], (f * 10 + c) as f32);
+            }
+        }
+        assert!(r.pop_start().is_none());
+    }
+
+    #[test]
+    fn ring_overflow_evicts_oldest_frame() {
+        let mut r = Ring::new(2, 2);
+        for f in 0..3 {
+            let s = r.claim_tail();
+            r.data[s] = f as f32;
+            r.data[s + 1] = -(f as f32);
+        }
+        assert_eq!(r.len, 2);
+        let s = r.pop_start().unwrap();
+        assert_eq!((r.data[s], r.data[s + 1]), (1.0, -1.0)); // frame 0 evicted
+    }
+
+    #[test]
+    fn ring_dup_last_repeats_newest_frame() {
+        let mut r = Ring::new(4, 2);
+        let s = r.claim_tail();
+        r.data[s] = 7.0;
+        r.data[s + 1] = 8.0;
+        r.last.copy_from_slice(&[7.0, 8.0]);
+        r.dup_last();
+        assert_eq!(r.len, 2);
+        r.pop_drop();
+        let s = r.pop_start().unwrap();
+        assert_eq!((r.data[s], r.data[s + 1]), (7.0, 8.0));
+    }
+
+    #[test]
+    fn ring_silence_zeroes_all_channels() {
+        let mut r = Ring::new(2, 4);
+        let s = r.claim_tail();
+        for c in 0..4 {
+            r.data[s + c] = 9.0;
+        }
+        r.pop_drop();
+        r.push_silence();
+        let s = r.pop_start().unwrap();
+        assert_eq!(&r.data[s..s + 4], &[0.0; 4]);
     }
 }
