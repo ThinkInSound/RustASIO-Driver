@@ -387,11 +387,12 @@ pub fn set_device_filter(filter: &str) {
     }
 }
 
-/// Fold a friendly name for matching: lowercase, with USB re-enumeration
-/// counters stripped — "Speakers (2- Model 12)" and "Speakers (Model 12)"
-/// are the same physical device across replugs/ports, and a config written
-/// with one must keep matching the other (cost one "driver failed to load"
-/// support case on a Tascam Model 12, 2026-07-16).
+/// Fold a friendly name: lowercase with "N- " counters stripped. LAST-RESORT
+/// tier only — "(2- Model 12)" can be a genuinely distinct endpoint of the
+/// same device (Tascam Model 12: main outs vs Bluetooth 9/10), so folding
+/// must never override an exact or substring match. Tiering learned the hard
+/// way, 2026-07-16: fold-first bound the Bluetooth pair no matter which
+/// endpoint the user picked.
 pub fn fold_device_name(name: &str) -> String {
     let lower = name.to_lowercase();
     let mut out = String::with_capacity(lower.len());
@@ -415,6 +416,43 @@ pub fn fold_device_name(name: &str) -> String {
     out
 }
 
+/// Match quality of `name` against the user's filter: exact beats substring
+/// beats folded; 0 = no match. Shared by the device pickers and the panel's
+/// preselect so they can never disagree.
+pub fn match_score(name: &str, filter: &str) -> u8 {
+    let raw = filter.to_lowercase();
+    let ln = name.to_lowercase();
+    if ln == raw {
+        3
+    } else if ln.contains(&raw) {
+        2
+    } else if fold_device_name(name).contains(&fold_device_name(filter)) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Index of the best-matching endpoint in a collection (highest score wins,
+/// first wins ties). None = nothing matched at all.
+unsafe fn best_match_index(coll: *mut c_void, count: u32, filter: &str) -> Option<u32> {
+    let mut best: Option<(u8, u32)> = None;
+    for i in 0..count {
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) < 0 {
+            continue;
+        }
+        let name = device_friendly_name(dev);
+        release(dev);
+        let Some(name) = name else { continue };
+        let score = match_score(&name, filter);
+        if score > 0 && best.is_none_or(|(bs, _)| score > bs) {
+            best = Some((score, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
 /// The render endpoint streams open on: the first ACTIVE endpoint whose name
 /// contains the configured filter, or the Windows default when the filter is
 /// empty or matches nothing (the panel shows what actually bound).
@@ -426,7 +464,6 @@ unsafe fn selected_render_device() -> Result<*mut c_void, HRESULT> {
     if filter.is_empty() {
         return default_render_device();
     }
-    let needle = fold_device_name(&filter);
     let enumerator = make_enumerator()?;
     let mut coll: *mut c_void = std::ptr::null_mut();
     let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
@@ -437,16 +474,12 @@ unsafe fn selected_render_device() -> Result<*mut c_void, HRESULT> {
     }
     let mut count = 0u32;
     com_call!(coll, IMMDeviceCollectionVtbl, GetCount, &mut count);
-    for i in 0..count {
+    if let Some(i) = best_match_index(coll, count, &filter) {
         let mut dev: *mut c_void = std::ptr::null_mut();
-        if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) < 0 {
-            continue;
-        }
-        if device_friendly_name(dev).is_some_and(|n| fold_device_name(&n).contains(&needle)) {
+        if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) >= 0 {
             release(coll);
             return Ok(dev);
         }
-        release(dev);
     }
     release(coll);
     default_render_device()
@@ -753,7 +786,6 @@ unsafe fn selected_capture_device() -> Result<*mut c_void, HRESULT> {
         return Err(E_DRIVER);
     }
     if !filter.is_empty() {
-        let needle = fold_device_name(&filter);
         if let Ok(enumerator) = make_enumerator() {
             let mut coll: *mut c_void = std::ptr::null_mut();
             let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
@@ -762,18 +794,12 @@ unsafe fn selected_capture_device() -> Result<*mut c_void, HRESULT> {
             if hr >= 0 {
                 let mut count = 0u32;
                 com_call!(coll, IMMDeviceCollectionVtbl, GetCount, &mut count);
-                for i in 0..count {
+                if let Some(i) = best_match_index(coll, count, &filter) {
                     let mut dev: *mut c_void = std::ptr::null_mut();
-                    if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) < 0 {
-                        continue;
-                    }
-                    if device_friendly_name(dev)
-                        .is_some_and(|n| fold_device_name(&n).contains(&needle))
-                    {
+                    if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) >= 0 {
                         release(coll);
                         return Ok(dev);
                     }
-                    release(dev);
                 }
                 release(coll);
             }

@@ -243,11 +243,15 @@ pub fn show(
 
         add(device, "(Windows default)");
         let mut dev_sel = 0usize;
-        let needle = crate::wasapi::fold_device_name(current_device);
+        let mut dev_score = 0u8;
         for (i, n) in names.iter().enumerate() {
             add(device, n);
-            if !needle.is_empty() && crate::wasapi::fold_device_name(n).contains(&needle) {
-                dev_sel = i + 1;
+            if !current_device.is_empty() {
+                let s = crate::wasapi::match_score(n, current_device);
+                if s > dev_score {
+                    dev_score = s;
+                    dev_sel = i + 1;
+                }
             }
         }
         SendMessageW(device, CB_SETCURSEL, dev_sel, 0);
@@ -255,14 +259,15 @@ pub fn show(
         add(input, "(Windows default)");
         add(input, "(disabled)");
         let mut in_sel = if current_input.eq_ignore_ascii_case("none") { 1 } else { 0 };
-        let in_needle = crate::wasapi::fold_device_name(current_input);
+        let mut in_score = 0u8;
         for (i, n) in input_names.iter().enumerate() {
             add(input, n);
-            if in_sel == 0
-                && !in_needle.is_empty()
-                && crate::wasapi::fold_device_name(n).contains(&in_needle)
-            {
-                in_sel = i + 2;
+            if in_sel != 1 && !current_input.is_empty() {
+                let s = crate::wasapi::match_score(n, current_input);
+                if s > in_score {
+                    in_score = s;
+                    in_sel = i + 2;
+                }
             }
         }
         SendMessageW(input, CB_SETCURSEL, in_sel, 0);
