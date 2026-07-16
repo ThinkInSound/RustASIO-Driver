@@ -60,10 +60,11 @@ fn apply_from_controls() {
         } else {
             None
         };
-        let input = if ii > 0 {
-            s.input_names.get(ii as usize - 1).map(|s| s.as_str())
-        } else {
-            None
+        // input combo: 0 = default (no key), 1 = disabled ("none"), 2.. = endpoints
+        let input = match ii {
+            1 => Some("none"),
+            i if i > 1 => s.input_names.get(i as usize - 2).map(|s| s.as_str()),
+            _ => None,
         };
         let mode = ["auto", "exclusive", "shared"][mi];
         let buffer = s.period * [1, 2, 4][bi];
@@ -252,12 +253,13 @@ pub fn show(
         SendMessageW(device, CB_SETCURSEL, dev_sel, 0);
 
         add(input, "(Windows default)");
-        let mut in_sel = 0usize;
+        add(input, "(disabled)");
+        let mut in_sel = if current_input.eq_ignore_ascii_case("none") { 1 } else { 0 };
         let in_needle = current_input.to_lowercase();
         for (i, n) in input_names.iter().enumerate() {
             add(input, n);
-            if !in_needle.is_empty() && n.to_lowercase().contains(&in_needle) {
-                in_sel = i + 1;
+            if in_sel == 0 && !in_needle.is_empty() && n.to_lowercase().contains(&in_needle) {
+                in_sel = i + 2;
             }
         }
         SendMessageW(input, CB_SETCURSEL, in_sel, 0);

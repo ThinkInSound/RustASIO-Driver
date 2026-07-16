@@ -719,6 +719,11 @@ pub fn capture_device_names() -> Vec<String> {
 
 unsafe fn selected_capture_device() -> Result<*mut c_void, HRESULT> {
     let filter = INPUT_FILTER.lock().map(|s| s.clone()).unwrap_or_default();
+    if filter.eq_ignore_ascii_case("none") {
+        // Inputs disabled by config. A host that opens inputs anyway gets
+        // the silent-input downgrade path, never a stray device.
+        return Err(E_DRIVER);
+    }
     if !filter.is_empty() {
         let needle = filter.to_lowercase();
         if let Ok(enumerator) = make_enumerator() {

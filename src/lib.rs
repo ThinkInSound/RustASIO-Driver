@@ -331,8 +331,13 @@ fn config_device() -> String {
 }
 
 /// Input device pick (`input_device = "<substring>"`), same semantics.
+/// The literal value "none" disables capture entirely (output-only driver).
 fn config_input_device() -> String {
     config_value("input_device").unwrap_or_default()
+}
+
+fn input_disabled() -> bool {
+    config_input_device().eq_ignore_ascii_case("none")
 }
 
 /// Rewrite the config with the panel's picks. Known keys are replaced, any
@@ -463,9 +468,13 @@ fn run_probe() -> Result<(), i32> {
             MODE_RESOLVED.store(info.resolved_mode as u32, Ordering::Release);
             CONFIG_MODE_USED.store(mode as u32, Ordering::Release);
             INPUT_AVAILABLE.store(
-                match wasapi::probe_input(info.rate) {
-                    Ok(()) => 1,
-                    Err(hr) => hr.min(-1),
+                if input_disabled() {
+                    0 // user turned inputs off: hosts see an output-only driver
+                } else {
+                    match wasapi::probe_input(info.rate) {
+                        Ok(()) => 1,
+                        Err(hr) => hr.min(-1),
+                    }
                 },
                 Ordering::Release,
             );
@@ -977,12 +986,16 @@ pub(crate) fn panel_status_text() -> String {
         None => ("not created".to_string(), 0, 0, 0, 0, 0),
     };
     drop(stats);
-    let input = match (INPUT_AVAILABLE.load(Ordering::Acquire), input_live) {
-        (1, 1) => "capturing".to_string(),
-        (1, s) if s < 0 => format!("open failed ({:#010X})", s as u32),
-        (1, _) => "ready".to_string(),
-        (s, _) if s < 0 => format!("unavailable ({:#010X})", s as u32),
-        _ => "unavailable".to_string(),
+    let input = if input_disabled() {
+        "disabled".to_string()
+    } else {
+        match (INPUT_AVAILABLE.load(Ordering::Acquire), input_live) {
+            (1, 1) => "capturing".to_string(),
+            (1, s) if s < 0 => format!("open failed ({:#010X})", s as u32),
+            (1, _) => "ready".to_string(),
+            (s, _) if s < 0 => format!("unavailable ({:#010X})", s as u32),
+            _ => "unavailable".to_string(),
+        }
     };
     let mode = match MODE_RESOLVED.load(Ordering::Acquire) as u8 {
         wasapi::MODE_EXCLUSIVE => "WASAPI exclusive",
