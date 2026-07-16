@@ -10,6 +10,7 @@
 
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
+mod panel;
 mod wasapi;
 
 use std::ffi::c_void;
@@ -322,6 +323,30 @@ fn config_mode() -> u8 {
 /// against endpoint names (panel lists them). Missing/empty = Windows default.
 fn config_device() -> String {
     config_value("device").unwrap_or_default()
+}
+
+/// Rewrite the config with the panel's picks. Known keys are replaced, any
+/// other lines preserved; no device means "follow the Windows default".
+fn write_user_config(device: Option<&str>, mode: &str, buffer: i32) {
+    let Some(profile) = std::env::var_os("USERPROFILE") else { return };
+    let mut path = std::path::PathBuf::from(profile);
+    path.push("RustASIO.toml");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines = vec![format!("mode = \"{mode}\""), format!("buffer = {buffer}")];
+    if let Some(d) = device {
+        lines.push(format!("device = \"{d}\""));
+    }
+    for line in existing.lines() {
+        let t = line.trim();
+        if !t.is_empty()
+            && !t.starts_with("mode")
+            && !t.starts_with("buffer")
+            && !t.starts_with("device")
+        {
+            lines.push(line.to_string());
+        }
+    }
+    let _ = std::fs::write(&path, lines.join("\r\n") + "\r\n");
 }
 
 /// Preferred ASIO buffer (`buffer = <frames>`), snapped to the nearest
@@ -830,22 +855,18 @@ unsafe extern "system" fn drv_dispose_buffers(this: *mut Driver) -> AsioError {
 static PANEL_OPEN: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, MessageBoxW, SetForegroundWindow, MB_ICONINFORMATION, MB_OK, MB_TOPMOST,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, SetForegroundWindow};
     if PANEL_OPEN
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
-        // Already open — surface the existing box instead of stacking one.
+        // Already open — surface the existing window instead of stacking one.
         let hwnd = FindWindowW(std::ptr::null(), wide("RustASIO").as_ptr());
         if !hwnd.is_null() {
             SetForegroundWindow(hwnd);
         }
         return ASE_OK;
     }
-    // Placeholder panel (M4 replaces this with real settings UI). Called on
-    // the host's UI thread; blocking modal is fine here.
     let rate = f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire));
     let (buffer, underruns, input_live, drift, dry, late) = {
         let eng = engine_of(&*this);
@@ -874,18 +895,10 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
         wasapi::MODE_EXCLUSIVE => "WASAPI exclusive (event-driven)",
         _ => "WASAPI shared (IAudioClient3)",
     };
-    let period = PERIOD_FRAMES.load(Ordering::Acquire);
+    let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
     let device = wasapi::device_name();
-    let outputs = wasapi::render_device_names();
-    let outputs = if outputs.is_empty() {
-        "(none found)".to_string()
-    } else {
-        outputs.join("\n  ")
-    };
     let text = format!(
-        "RustASIO v0.1 (milestone 4)\n\nDevice: {device}\n\
-         Available outputs (pick with device = \"<part of name>\"):\n  {outputs}\n\
-         Mode: {mode}\n\
+        "RustASIO v0.1 (milestone 4)\n\nBound device: {device}\nMode: {mode}\n\
          Sample rate: {rate} Hz\nBuffer: {buffer} (device period {period})\n\
          Input: {input}\n\
          Device timeouts: {underruns}\n\
@@ -893,24 +906,19 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
          slow for this buffer)\n\
          Input clock slips: {drift} (drift compensation, harmless)\n\
          Input dry reads: {dry} (should stay 0 after warmup)\n\n\
-         Config: %USERPROFILE%\\RustASIO.toml\n\
-         mode = \"auto\" | \"exclusive\" | \"shared\"\n\
-         buffer = <frames> (snapped to 1/2/4 x period)\n\
-         Edits apply live: the driver asks the host to reopen it.\n\
-         Settings dialog arrives later in M4."
+         OK/Apply write %USERPROFILE%\\RustASIO.toml; changes apply \
+         live (the driver asks the host to reopen it)."
     );
-    // Own thread: a modal box on the host's UI thread freezes the DAW window
-    // until dismissed (seen in Ableton). State was snapshotted above, so the
-    // thread carries only an owned String — never the driver pointer.
-    // DllCanUnloadNow reports busy while PANEL_OPEN so the DLL can't unload
-    // beneath the box.
+    let outputs = wasapi::render_device_names();
+    let cur_device = config_device();
+    let cur_mode = config_mode();
+    let cur_buffer = preferred_frames(period);
+    // Own thread: a blocking panel on the host's UI thread freezes the DAW
+    // window (seen in Ableton). State was snapshotted above, so the thread
+    // carries only owned data — never the driver pointer. DllCanUnloadNow
+    // reports busy while PANEL_OPEN so the DLL can't unload beneath it.
     std::thread::spawn(move || {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            wide(&text).as_ptr(),
-            wide("RustASIO").as_ptr(),
-            MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
-        );
+        panel::show(&text, outputs, period, &cur_device, cur_mode, cur_buffer);
         PANEL_OPEN.store(false, Ordering::Release);
     });
     ASE_OK

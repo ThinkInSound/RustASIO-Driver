@@ -1,0 +1,255 @@
+//! Native control panel: output device / mode / buffer pickers that write
+//! %USERPROFILE%\RustASIO.toml. The config watcher sees the edit and fires
+//! kAsioResetRequest, so Apply takes effect in the host within ~1 s — same
+//! pattern as hand-editing the file, one code path for both.
+//!
+//! Runs on its own thread (a blocking panel froze Ableton's UI thread) with
+//! a plain message loop; PANEL_OPEN in lib.rs guarantees a single instance.
+
+#![allow(non_snake_case)]
+
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    IsDialogMessageW, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
+    SetForegroundWindow, ShowWindow, TranslateMessage, CBS_DROPDOWNLIST, CB_ADDSTRING,
+    CB_GETCURSEL, CB_SETCURSEL, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND, WM_DESTROY,
+    WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+    WS_VISIBLE, WS_VSCROLL,
+};
+
+use crate::wide;
+
+const IDC_OK: usize = 1;
+const IDC_CANCEL: usize = 2;
+const IDC_APPLY: usize = 3;
+const COLOR_BTNFACE: usize = 15;
+
+/// Live panel state (single instance — guarded by PANEL_OPEN in lib.rs).
+/// HWNDs stored as usize so the Mutex stays Send.
+struct State {
+    device: usize,
+    mode: usize,
+    buffer: usize,
+    names: Vec<String>,
+    period: i32,
+}
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn apply_from_controls() {
+    let st = STATE.lock().ok();
+    let Some(Some(s)) = st.as_deref() else { return };
+    unsafe {
+        let di = SendMessageW(s.device as HWND, CB_GETCURSEL, 0, 0);
+        let mi = SendMessageW(s.mode as HWND, CB_GETCURSEL, 0, 0).clamp(0, 2) as usize;
+        let bi = SendMessageW(s.buffer as HWND, CB_GETCURSEL, 0, 0).clamp(0, 2) as usize;
+        // index 0 = "(Windows default)" → drop the device key entirely
+        let device = if di > 0 {
+            s.names.get(di as usize - 1).map(|s| s.as_str())
+        } else {
+            None
+        };
+        let mode = ["auto", "exclusive", "shared"][mi];
+        let buffer = s.period * [1, 2, 4][bi];
+        crate::write_user_config(device, mode, buffer);
+    }
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_COMMAND => {
+            match w & 0xFFFF {
+                IDC_OK => {
+                    apply_from_controls();
+                    DestroyWindow(hwnd);
+                }
+                IDC_APPLY => apply_from_controls(),
+                IDC_CANCEL => {
+                    DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
+/// Build, run, and tear down the panel. Blocks until the window closes —
+/// call from the dedicated panel thread only.
+pub fn show(status: &str, names: Vec<String>, period: i32, current_device: &str, current_mode: u8, current_buffer: i32) {
+    unsafe {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class_name = wide("RustASIOPanel");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: std::ptr::null_mut(),
+            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+            hbrBackground: (COLOR_BTNFACE + 1) as *mut c_void,
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc); // second registration fails harmlessly
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            wide("RustASIO").as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+            120,
+            120,
+            500,
+            430,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+
+        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let mut set_font = |h: HWND| {
+            SendMessageW(h, WM_SETFONT, font as usize, 1);
+        };
+        let mk = |class: &str, text: &str, style: u32, x, y, w, h, id: usize| {
+            CreateWindowExW(
+                0,
+                wide(class).as_ptr(),
+                wide(text).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                x,
+                y,
+                w,
+                h,
+                hwnd,
+                id as *mut c_void,
+                hinst,
+                std::ptr::null(),
+            )
+        };
+
+        let status_ctl = mk("STATIC", status, 0, 12, 10, 460, 168, 0);
+        let l1 = mk("STATIC", "Output device", 0, 12, 188, 120, 20, 0);
+        let device = mk(
+            "COMBOBOX",
+            "",
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+            140,
+            184,
+            330,
+            240,
+            0,
+        );
+        let l2 = mk("STATIC", "Mode", 0, 12, 220, 120, 20, 0);
+        let mode = mk(
+            "COMBOBOX",
+            "",
+            WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+            140,
+            216,
+            330,
+            140,
+            0,
+        );
+        let l3 = mk("STATIC", "Buffer size", 0, 12, 252, 120, 20, 0);
+        let buffer = mk(
+            "COMBOBOX",
+            "",
+            WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+            140,
+            248,
+            330,
+            140,
+            0,
+        );
+        let b_ok = mk("BUTTON", "OK", WS_TABSTOP, 200, 300, 80, 26, IDC_OK);
+        let b_apply = mk("BUTTON", "Apply", WS_TABSTOP, 290, 300, 80, 26, IDC_APPLY);
+        let b_cancel = mk("BUTTON", "Cancel", WS_TABSTOP, 380, 300, 80, 26, IDC_CANCEL);
+        for h in [status_ctl, l1, device, l2, mode, l3, buffer, b_ok, b_apply, b_cancel] {
+            set_font(h);
+        }
+
+        let add = |combo: HWND, text: &str| {
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(text).as_ptr() as LPARAM);
+        };
+
+        add(device, "(Windows default)");
+        let mut dev_sel = 0usize;
+        let needle = current_device.to_lowercase();
+        for (i, n) in names.iter().enumerate() {
+            add(device, n);
+            if !needle.is_empty() && n.to_lowercase().contains(&needle) {
+                dev_sel = i + 1;
+            }
+        }
+        SendMessageW(device, CB_SETCURSEL, dev_sel, 0);
+
+        for m in ["auto (exclusive, shared fallback)", "exclusive", "shared"] {
+            add(mode, m);
+        }
+        SendMessageW(
+            mode,
+            CB_SETCURSEL,
+            match current_mode {
+                crate::wasapi::MODE_EXCLUSIVE => 1,
+                crate::wasapi::MODE_SHARED => 2,
+                _ => 0,
+            },
+            0,
+        );
+
+        let rate = f64::from_bits(crate::SAMPLE_RATE_BITS.load(std::sync::atomic::Ordering::Acquire));
+        let mut buf_sel = 0usize;
+        for (i, k) in [1i32, 2, 4].iter().enumerate() {
+            let frames = period * k;
+            add(buffer, &format!("{} samples ({:.1} ms)", frames, frames as f64 / rate * 1000.0));
+            if frames == current_buffer {
+                buf_sel = i;
+            }
+        }
+        SendMessageW(buffer, CB_SETCURSEL, buf_sel, 0);
+
+        if let Ok(mut st) = STATE.lock() {
+            *st = Some(State {
+                device: device as usize,
+                mode: mode as usize,
+                buffer: buffer as usize,
+                names,
+                period,
+            });
+        }
+
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if IsDialogMessageW(hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if let Ok(mut st) = STATE.lock() {
+            *st = None;
+        }
+    }
+}
