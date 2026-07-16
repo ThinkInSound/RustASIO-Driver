@@ -289,6 +289,10 @@ static INPUT_AVAILABLE: AtomicI32 = AtomicI32::new(0);
 // The config mode the last successful probe ran with — a differing
 // config_mode() means the query surface is stale and needs a re-probe.
 static CONFIG_MODE_USED: AtomicU32 = AtomicU32::new(wasapi::MODE_AUTO as u32);
+// Host-requested sample rate (f64 bits; 0 = none — follow the device mix
+// rate). Set by setSampleRate, consumed by every probe. Exclusive-tier
+// feature: shared mode cannot leave the mix rate.
+static REQUESTED_RATE_BITS: AtomicU64 = AtomicU64::new(0);
 // Same idea for the device keys (output + input).
 static CONFIG_DEVICE_USED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 static CONFIG_INPUT_USED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
@@ -448,7 +452,11 @@ fn run_probe() -> Result<(), i32> {
     if let Ok(mut i) = CONFIG_INPUT_USED.lock() {
         *i = input;
     }
-    match wasapi::probe(mode) {
+    let want_rate = match REQUESTED_RATE_BITS.load(Ordering::Acquire) {
+        0 => None,
+        bits => Some(f64::from_bits(bits) as u32),
+    };
+    match wasapi::probe(mode, want_rate) {
         Ok(info) => {
             SAMPLE_RATE_BITS.store((info.rate as f64).to_bits(), Ordering::Release);
             PERIOD_FRAMES.store(info.period_frames, Ordering::Release);
@@ -483,8 +491,14 @@ fn refresh_probe_if_reconfigured(d: &Driver) {
             .lock()
             .map(|used| *used != config_input_device())
             .unwrap_or(false);
+    let rate_pending = match REQUESTED_RATE_BITS.load(Ordering::Acquire) {
+        0 => false,
+        bits => bits != SAMPLE_RATE_BITS.load(Ordering::Acquire),
+    };
     if engine_of(d).is_none()
-        && (config_mode() as u32 != CONFIG_MODE_USED.load(Ordering::Acquire) || device_changed)
+        && (config_mode() as u32 != CONFIG_MODE_USED.load(Ordering::Acquire)
+            || device_changed
+            || rate_pending)
     {
         let _ = run_probe(); // failure keeps the previous published values
     }
@@ -529,6 +543,7 @@ unsafe extern "system" fn drv_start(this: *mut Driver) -> AsioError {
         sample_qpc: e.sample_qpc.clone(),
         init_result: init_result.clone(),
         underruns: e.underruns.clone(),
+        rate: f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire)) as u32,
         buffer_switch: e.buffer_switch.0,
         asio_message: e.asio_message.0,
         asio_bufs: e.asio_bufs,
@@ -658,8 +673,17 @@ unsafe extern "system" fn drv_get_buffer_size(
 }
 
 unsafe extern "system" fn drv_can_sample_rate(_this: *mut Driver, rate: f64) -> AsioError {
-    // Shared mode adopts the mix format; only the device's own rate works.
     if rate == f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire)) {
+        return ASE_OK; // current rate always works
+    }
+    // Other rates go through the exclusive tier; shared is mix-locked.
+    if config_mode() == wasapi::MODE_SHARED {
+        return ASE_NO_CLOCK;
+    }
+    // Standard rates only: some drivers' IsFormatSupported answers yes to
+    // anything and then fails at Initialize (Realtek accepted 12345 Hz).
+    const RATES: [f64; 6] = [44100.0, 48000.0, 88200.0, 96000.0, 176400.0, 192000.0];
+    if RATES.contains(&rate) && wasapi::rate_supported(rate as u32) {
         ASE_OK
     } else {
         ASE_NO_CLOCK
@@ -671,11 +695,33 @@ unsafe extern "system" fn drv_get_sample_rate(_this: *mut Driver, rate: *mut f64
     ASE_OK
 }
 
-unsafe extern "system" fn drv_set_sample_rate(_this: *mut Driver, rate: f64) -> AsioError {
+unsafe extern "system" fn drv_set_sample_rate(this: *mut Driver, rate: f64) -> AsioError {
     if rate == f64::from_bits(SAMPLE_RATE_BITS.load(Ordering::Acquire)) {
-        ASE_OK // already there; nothing to change in shared mode
-    } else {
-        ASE_NO_CLOCK
+        return ASE_OK; // already there
+    }
+    if drv_can_sample_rate(this, rate) != ASE_OK {
+        return ASE_NO_CLOCK;
+    }
+    REQUESTED_RATE_BITS.store(rate.to_bits(), Ordering::Release);
+    if engine_of(&*this).is_some() {
+        // Live stream: the switch needs a full reopen. Ask the host; the
+        // re-probe happens on its way back in (rate_pending in the refresh).
+        let msg = engine_of(&*this).as_ref().map(|e| e.asio_message.0);
+        if let Some(msg) = msg {
+            msg(K_ASIO_RESET_REQUEST, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        }
+        return ASE_OK;
+    }
+    // No stream: re-probe now so the host reads the new rate immediately.
+    match run_probe() {
+        Ok(()) if SAMPLE_RATE_BITS.load(Ordering::Acquire) == rate.to_bits() => ASE_OK,
+        _ => {
+            // Device refused after all — forget the request and republish
+            // the old truth.
+            REQUESTED_RATE_BITS.store(0, Ordering::Release);
+            let _ = run_probe();
+            ASE_NO_CLOCK
+        }
     }
 }
 

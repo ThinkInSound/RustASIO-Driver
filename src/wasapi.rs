@@ -521,7 +521,10 @@ unsafe fn finish_session(
 }
 
 /// Shared mode at the IAudioClient3 engine period (pinned when legal).
-unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
+unsafe fn open_shared(
+    want_period: Option<u32>,
+    want_rate: Option<u32>,
+) -> Result<Session, HRESULT> {
     let device = selected_render_device()?;
     let client = activate_client(device);
     release(device);
@@ -534,6 +537,13 @@ unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
         return Err(hr);
     }
     let f = &*fmt;
+    // Shared adopts the engine mix format wholesale — a different requested
+    // rate is only reachable through the exclusive tier.
+    if want_rate.is_some_and(|r| r != f.samples_per_sec) {
+        CoTaskMemFree(fmt as *const c_void);
+        release(client);
+        return Err(E_DRIVER);
+    }
     let is_float = f.format_tag == WAVE_FORMAT_IEEE_FLOAT
         || (f.format_tag == WAVE_FORMAT_EXTENSIBLE
             && crate::guid_eq(&f.sub_format, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)
@@ -572,9 +582,12 @@ unsafe fn open_shared(want_period: Option<u32>) -> Result<Session, HRESULT> {
 
 /// Exclusive mode at the device minimum period, event-driven. Handles the
 /// BUFFER_SIZE_NOT_ALIGNED dance (fresh IAudioClient, aligned period).
-unsafe fn open_exclusive(want_period: Option<u32>) -> Result<Session, HRESULT> {
+unsafe fn open_exclusive(
+    want_period: Option<u32>,
+    want_rate: Option<u32>,
+) -> Result<Session, HRESULT> {
     let device = selected_render_device()?;
-    let result = open_exclusive_on(device, want_period);
+    let result = open_exclusive_on(device, want_period, want_rate);
     release(device);
     result
 }
@@ -582,6 +595,7 @@ unsafe fn open_exclusive(want_period: Option<u32>) -> Result<Session, HRESULT> {
 unsafe fn open_exclusive_on(
     device: *mut c_void,
     want_period: Option<u32>,
+    want_rate: Option<u32>,
 ) -> Result<Session, HRESULT> {
     let client = activate_client(device)?;
 
@@ -593,7 +607,9 @@ unsafe fn open_exclusive_on(
         release(client);
         return Err(hr);
     }
-    let rate = (*mixfmt).samples_per_sec;
+    // Exclusive isn't tied to the mix rate: a host-requested rate is tried
+    // as-is (rate switching); without one the mix rate is the safe answer.
+    let rate = want_rate.unwrap_or((*mixfmt).samples_per_sec);
     CoTaskMemFree(mixfmt as *const c_void);
 
     // First device format the endpoint accepts wins, best quality first.
@@ -959,11 +975,50 @@ pub fn probe_input(render_rate: u32) -> Result<(), HRESULT> {
 }
 
 /// Open by requested mode; MODE_AUTO tries exclusive first.
-unsafe fn open_mode(mode: u8, want_period: Option<u32>) -> Result<Session, HRESULT> {
+unsafe fn open_mode(
+    mode: u8,
+    want_period: Option<u32>,
+    want_rate: Option<u32>,
+) -> Result<Session, HRESULT> {
     match mode {
-        MODE_EXCLUSIVE => open_exclusive(want_period),
-        MODE_SHARED => open_shared(want_period),
-        _ => open_exclusive(want_period).or_else(|_| open_shared(want_period)),
+        MODE_EXCLUSIVE => open_exclusive(want_period, want_rate),
+        MODE_SHARED => open_shared(want_period, want_rate),
+        _ => open_exclusive(want_period, want_rate)
+            .or_else(|_| open_shared(want_period, want_rate)),
+    }
+}
+
+/// Can the render endpoint run exclusively at this rate? Cheap capability
+/// question (IsFormatSupported only — no stream is opened), used by
+/// canSampleRate/setSampleRate.
+pub fn rate_supported(rate: u32) -> bool {
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
+        let owns_com = hr == 0;
+        let ok = (|| {
+            let device = selected_render_device().ok()?;
+            let client = activate_client(device);
+            release(device);
+            let client = client.ok()?;
+            let mut ok = false;
+            for fmt in [SampleFmt::F32, SampleFmt::I24In32, SampleFmt::I16] {
+                let wfx = make_format(rate, fmt);
+                if com_call!(client, IAudioClient3Vtbl, IsFormatSupported,
+                    AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx as *const WaveFormatEx,
+                    std::ptr::null_mut()) == 0
+                {
+                    ok = true;
+                    break;
+                }
+            }
+            release(client);
+            Some(ok)
+        })()
+        .unwrap_or(false);
+        if owns_com {
+            CoUninitialize();
+        }
+        ok
     }
 }
 
@@ -1048,7 +1103,7 @@ const K_ASIO_LATENCIES_CHANGED: i32 = 6;
 /// Discovery for init()/getBufferSize(): opens a stream the same way start()
 /// will (exclusive included — that's the only way to learn the aligned buffer
 /// size), then releases everything immediately.
-pub fn probe(mode: u8) -> Result<DeviceInfo, HRESULT> {
+pub fn probe(mode: u8, want_rate: Option<u32>) -> Result<DeviceInfo, HRESULT> {
     PERIOD_FLOOR.store(0, Ordering::Release);
     ACTIVE_PERIOD.store(0, Ordering::Release);
     ACTIVE_TOTAL.store(0, Ordering::Release);
@@ -1059,7 +1114,7 @@ pub fn probe(mode: u8) -> Result<DeviceInfo, HRESULT> {
         if let Ok(mut n) = DEVICE_NAME.lock() {
             *n = read_selected_render_name().unwrap_or_default();
         }
-        let result = open_mode(mode, None).map(|s| DeviceInfo {
+        let result = open_mode(mode, None, want_rate).map(|s| DeviceInfo {
             rate: s.rate,
             period_frames: s.frames,
             resolved_mode: s.mode,
@@ -1082,6 +1137,8 @@ pub struct RenderParams {
     /// 0 = pending, 1 = ok, negative = failing HRESULT
     pub init_result: Arc<AtomicI32>,
     pub underruns: Arc<AtomicU64>,
+    /// stream rate (Hz) — the host may have switched it away from the mix rate
+    pub rate: u32,
     pub buffer_switch: unsafe extern "system" fn(i32, i32),
     /// host asioMessage — reset request on device loss, latency-changed
     /// after period escalation
@@ -1240,7 +1297,8 @@ pub fn run_render(p: RenderParams) {
         } else {
             p.frames
         };
-        let mut session = match open_mode(p.mode, Some(want0)) {
+        let want_rate = if p.rate > 0 { Some(p.rate) } else { None };
+        let mut session = match open_mode(p.mode, Some(want0), want_rate) {
             Ok(s) => s,
             Err(hr) => return fail(hr, &p, owns_com),
         };
@@ -1591,10 +1649,10 @@ pub fn run_render(p: RenderParams) {
             }
             // Reopen at double the period; the ASIO contract is untouched.
             let next = dev_frames * 2;
-            let want_rate = session.rate;
+            let same_rate = session.rate;
             drop(session);
-            session = match open_mode(p.mode, Some(next)) {
-                Ok(s) if s.rate == want_rate
+            session = match open_mode(p.mode, Some(next), Some(same_rate)) {
+                Ok(s) if s.rate == same_rate
                     && s.frames <= p.asio_frames
                     && s.frames > 0
                     && p.asio_frames % s.frames == 0 =>
