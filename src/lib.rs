@@ -525,6 +525,13 @@ unsafe extern "system" fn drv_get_error_message(_this: *mut Driver, text: *mut u
     let hr = LAST_HR.load(Ordering::Acquire);
     let msg = if hr == 0 {
         "RustASIO: no error".to_string()
+    } else if hr == 0x80004005u32 as i32 {
+        // Our generic marker: format negotiation failed on whatever device
+        // was selected (or the fallback default — often a virtual endpoint
+        // that refuses exclusive mode).
+        "RustASIO: device unusable in this mode - check device & mode in \
+         the control panel"
+            .to_string()
     } else {
         format!("RustASIO: WASAPI error HRESULT {:#010X}", hr as u32)
     };

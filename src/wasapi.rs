@@ -387,6 +387,34 @@ pub fn set_device_filter(filter: &str) {
     }
 }
 
+/// Fold a friendly name for matching: lowercase, with USB re-enumeration
+/// counters stripped — "Speakers (2- Model 12)" and "Speakers (Model 12)"
+/// are the same physical device across replugs/ports, and a config written
+/// with one must keep matching the other (cost one "driver failed to load"
+/// support case on a Tascam Model 12, 2026-07-16).
+pub fn fold_device_name(name: &str) -> String {
+    let lower = name.to_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    let chars: Vec<char> = lower.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        // skip a "N- " run (digits, dash, space)
+        if chars[i].is_ascii_digit() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j + 1 < chars.len() && chars[j] == '-' && chars[j + 1] == ' ' {
+                i = j + 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// The render endpoint streams open on: the first ACTIVE endpoint whose name
 /// contains the configured filter, or the Windows default when the filter is
 /// empty or matches nothing (the panel shows what actually bound).
@@ -398,7 +426,7 @@ unsafe fn selected_render_device() -> Result<*mut c_void, HRESULT> {
     if filter.is_empty() {
         return default_render_device();
     }
-    let needle = filter.to_lowercase();
+    let needle = fold_device_name(&filter);
     let enumerator = make_enumerator()?;
     let mut coll: *mut c_void = std::ptr::null_mut();
     let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
@@ -414,7 +442,7 @@ unsafe fn selected_render_device() -> Result<*mut c_void, HRESULT> {
         if com_call!(coll, IMMDeviceCollectionVtbl, Item, i, &mut dev) < 0 {
             continue;
         }
-        if device_friendly_name(dev).is_some_and(|n| n.to_lowercase().contains(&needle)) {
+        if device_friendly_name(dev).is_some_and(|n| fold_device_name(&n).contains(&needle)) {
             release(coll);
             return Ok(dev);
         }
@@ -725,7 +753,7 @@ unsafe fn selected_capture_device() -> Result<*mut c_void, HRESULT> {
         return Err(E_DRIVER);
     }
     if !filter.is_empty() {
-        let needle = filter.to_lowercase();
+        let needle = fold_device_name(&filter);
         if let Ok(enumerator) = make_enumerator() {
             let mut coll: *mut c_void = std::ptr::null_mut();
             let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
@@ -740,7 +768,7 @@ unsafe fn selected_capture_device() -> Result<*mut c_void, HRESULT> {
                         continue;
                     }
                     if device_friendly_name(dev)
-                        .is_some_and(|n| n.to_lowercase().contains(&needle))
+                        .is_some_and(|n| fold_device_name(&n).contains(&needle))
                     {
                         release(coll);
                         return Ok(dev);

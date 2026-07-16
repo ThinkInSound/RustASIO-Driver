@@ -243,10 +243,10 @@ pub fn show(
 
         add(device, "(Windows default)");
         let mut dev_sel = 0usize;
-        let needle = current_device.to_lowercase();
+        let needle = crate::wasapi::fold_device_name(current_device);
         for (i, n) in names.iter().enumerate() {
             add(device, n);
-            if !needle.is_empty() && n.to_lowercase().contains(&needle) {
+            if !needle.is_empty() && crate::wasapi::fold_device_name(n).contains(&needle) {
                 dev_sel = i + 1;
             }
         }
@@ -255,10 +255,13 @@ pub fn show(
         add(input, "(Windows default)");
         add(input, "(disabled)");
         let mut in_sel = if current_input.eq_ignore_ascii_case("none") { 1 } else { 0 };
-        let in_needle = current_input.to_lowercase();
+        let in_needle = crate::wasapi::fold_device_name(current_input);
         for (i, n) in input_names.iter().enumerate() {
             add(input, n);
-            if in_sel == 0 && !in_needle.is_empty() && n.to_lowercase().contains(&in_needle) {
+            if in_sel == 0
+                && !in_needle.is_empty()
+                && crate::wasapi::fold_device_name(n).contains(&in_needle)
+            {
                 in_sel = i + 2;
             }
         }
