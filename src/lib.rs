@@ -465,7 +465,19 @@ fn run_probe() -> Result<(), i32> {
         0 => None,
         bits => Some(f64::from_bits(bits) as u32),
     };
-    match wasapi::probe(mode, want_rate) {
+    // Exclusive that the endpoint refuses (Bluetooth, virtual devices) falls
+    // back to shared instead of killing the driver in the host — the panel's
+    // resolved-mode line shows what actually opened. Validating this at
+    // Apply time instead deadlocked/froze the UI (BT endpoints can block
+    // capability probes indefinitely, 2026-07-16).
+    let probed = wasapi::probe(mode, want_rate).or_else(|hr| {
+        if mode == wasapi::MODE_EXCLUSIVE {
+            wasapi::probe(wasapi::MODE_SHARED, want_rate)
+        } else {
+            Err(hr)
+        }
+    });
+    match probed {
         Ok(info) => {
             SAMPLE_RATE_BITS.store((info.rate as f64).to_bits(), Ordering::Release);
             PERIOD_FRAMES.store(info.period_frames, Ordering::Release);
