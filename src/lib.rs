@@ -470,13 +470,29 @@ fn run_probe() -> Result<(), i32> {
     // resolved-mode line shows what actually opened. Validating this at
     // Apply time instead deadlocked/froze the UI (BT endpoints can block
     // capability probes indefinitely, 2026-07-16).
-    let probed = wasapi::probe(mode, want_rate).or_else(|hr| {
-        if mode == wasapi::MODE_EXCLUSIVE {
-            wasapi::probe(wasapi::MODE_SHARED, want_rate)
-        } else {
-            Err(hr)
+    // Fallback ladder: requested mode+rate, then shared, then both again
+    // without the rate. A host-requested rate the current endpoint can't do
+    // (shared is mix-locked) must degrade the rate, never kill the driver.
+    let attempts: [(u8, Option<u32>); 4] = [
+        (mode, want_rate),
+        (wasapi::MODE_SHARED, want_rate),
+        (mode, None),
+        (wasapi::MODE_SHARED, None),
+    ];
+    let mut probed = Err(-1);
+    let mut used_rate = want_rate;
+    for (m, r) in attempts {
+        probed = wasapi::probe(m, r);
+        if probed.is_ok() {
+            used_rate = r;
+            break;
         }
-    });
+    }
+    if probed.is_ok() && used_rate.is_none() && want_rate.is_some() {
+        // The requested rate is unsatisfiable here — forget it, or the
+        // refresh path would re-probe forever chasing it.
+        REQUESTED_RATE_BITS.store(0, Ordering::Release);
+    }
     match probed {
         Ok(info) => {
             SAMPLE_RATE_BITS.store((info.rate as f64).to_bits(), Ordering::Release);
