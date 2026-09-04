@@ -1,0 +1,8 @@
+# Which Subroutine project the work in this directory belongs to.
+# Written by 'subroutine use --here'. Safe to delete: without it, new items go
+# wherever they went before, and nothing already recorded changes.
+connection = "local"
+workspace_id = "01a04609-fd06-7c44-9bf4-aa5cbab72cf1"  # personal
+workspace = "personal"
+project_id = "01a06a16-10a8-7d28-a41c-194050c4e82d"  # rustasio
+project = "rustasio"

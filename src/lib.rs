@@ -19,14 +19,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{HMODULE, MAX_PATH};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HMODULE, MAX_PATH, WIN32_ERROR,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyW, RegDeleteTreeW, RegSetValueExW, HKEY,
-    HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT,
+    HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 // ── identity ──────────────────────────────────────────────────────────────────
@@ -64,7 +66,7 @@ pub(crate) fn guid_eq(a: &GUID, b: &GUID) -> bool {
 type HRESULT = i32;
 const S_OK: HRESULT = 0;
 const S_FALSE: HRESULT = 1;
-const E_FAIL: HRESULT = 0x80004005u32 as i32;
+const E_UNEXPECTED: HRESULT = 0x8000FFFFu32 as i32;
 const E_POINTER: HRESULT = 0x80004003u32 as i32;
 const E_NOINTERFACE: HRESULT = 0x80004002u32 as i32;
 const CLASS_E_NOAGGREGATION: HRESULT = 0x80040110u32 as i32;
@@ -1282,28 +1284,60 @@ fn dll_path() -> Option<String> {
     }
 }
 
-unsafe fn set_reg_value(root: HKEY, subkey: &str, value_name: Option<&str>, data: &str) -> bool {
+/// Win32 status → HRESULT, the `HRESULT_FROM_WIN32` mapping. `ERROR_ACCESS_DENIED`
+/// (5) becomes 0x80070005, which regsvr32 prints as "Access is denied" — the
+/// answer callers actually need instead of a blanket E_FAIL.
+fn hresult_from_win32(err: WIN32_ERROR) -> HRESULT {
+    if err == ERROR_SUCCESS {
+        S_OK
+    } else {
+        (0x8007_0000 | (err & 0x0000_FFFF)) as i32
+    }
+}
+
+/// Creates `root\subkey` (non-volatile) and writes one REG_SZ value — the
+/// default value when `value_name` is `None`. Returns the Win32 status of the
+/// first failing call, or `ERROR_SUCCESS`.
+unsafe fn set_reg_value(
+    root: HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+    data: &str,
+) -> WIN32_ERROR {
     let mut key: HKEY = std::ptr::null_mut();
-    if RegCreateKeyW(root, wide(subkey).as_ptr(), &mut key) != 0 {
-        return false;
+    let st = RegCreateKeyExW(
+        root,
+        wide(subkey).as_ptr(),
+        0,
+        std::ptr::null(),
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE,
+        std::ptr::null(),
+        &mut key,
+        std::ptr::null_mut(),
+    );
+    if st != ERROR_SUCCESS {
+        return st;
     }
     let name = value_name.map(wide);
     let data_w = wide(data);
-    let ok = RegSetValueExW(
+    let st = RegSetValueExW(
         key,
         name.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()),
         0,
         REG_SZ,
         data_w.as_ptr() as *const u8,
         (data_w.len() * 2) as u32,
-    ) == 0;
+    );
     RegCloseKey(key);
-    ok
+    st
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
-    let Some(path) = dll_path() else { return E_FAIL };
+    // A missing module path is a distinct failure from a denied registry write —
+    // don't let it masquerade as "not elevated".
+    let Some(path) = dll_path() else { return E_UNEXPECTED };
 
     // COM hive: how the loader finds the DLL from the CLSID.
     let clsid_key = format!("CLSID\\{CLSID_STR}");
@@ -1311,28 +1345,37 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
     // ASIO hive: how hosts discover the driver exists.
     let asio_key = format!("SOFTWARE\\ASIO\\{DRIVER_NAME}");
 
-    let ok = set_reg_value(HKEY_CLASSES_ROOT, &clsid_key, None, DRIVER_NAME)
-        && set_reg_value(HKEY_CLASSES_ROOT, &inproc_key, None, &path)
-        && set_reg_value(HKEY_CLASSES_ROOT, &inproc_key, Some("ThreadingModel"), "Both")
-        && set_reg_value(HKEY_LOCAL_MACHINE, &asio_key, Some("CLSID"), CLSID_STR)
-        && set_reg_value(HKEY_LOCAL_MACHINE, &asio_key, Some("Description"), DRIVER_NAME);
-
-    if ok {
-        S_OK
-    } else {
-        E_FAIL // almost always: not elevated
+    // Sequential so we return the *first* failure (usually ERROR_ACCESS_DENIED
+    // on the first HKLM write when regsvr32 wasn't elevated).
+    let steps: [(HKEY, &str, Option<&str>, &str); 5] = [
+        (HKEY_CLASSES_ROOT, &clsid_key, None, DRIVER_NAME),
+        (HKEY_CLASSES_ROOT, &inproc_key, None, &path),
+        (HKEY_CLASSES_ROOT, &inproc_key, Some("ThreadingModel"), "Both"),
+        (HKEY_LOCAL_MACHINE, &asio_key, Some("CLSID"), CLSID_STR),
+        (HKEY_LOCAL_MACHINE, &asio_key, Some("Description"), DRIVER_NAME),
+    ];
+    for (root, key, name, data) in steps {
+        let st = set_reg_value(root, key, name, data);
+        if st != ERROR_SUCCESS {
+            return hresult_from_win32(st);
+        }
     }
+    S_OK
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
     let clsid_key = wide(&format!("CLSID\\{CLSID_STR}"));
     let asio_key = wide(&format!("SOFTWARE\\ASIO\\{DRIVER_NAME}"));
-    let a = RegDeleteTreeW(HKEY_CLASSES_ROOT, clsid_key.as_ptr());
-    let b = RegDeleteTreeW(HKEY_LOCAL_MACHINE, asio_key.as_ptr());
-    if a == 0 && b == 0 {
-        S_OK
-    } else {
-        E_FAIL
-    }
+    // Already-absent is a success for unregister — running it twice must not error.
+    let norm = |st: WIN32_ERROR| {
+        if st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND {
+            ERROR_SUCCESS
+        } else {
+            st
+        }
+    };
+    let a = norm(RegDeleteTreeW(HKEY_CLASSES_ROOT, clsid_key.as_ptr()));
+    let b = norm(RegDeleteTreeW(HKEY_LOCAL_MACHINE, asio_key.as_ptr()));
+    hresult_from_win32(if a != ERROR_SUCCESS { a } else { b })
 }
