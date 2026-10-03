@@ -32,10 +32,11 @@ exclusive mode.
 
 ## Screenshots
 
-<!-- Drop panel screenshots in docs/ and reference them here, e.g.:
 ![Control panel](docs/screenshot-panel.png)
--->
-*(coming soon)*
+
+The native control panel (no Electron, no webview — plain Win32): device
+and mode pickers, buffer size, and live status (underruns, late switches,
+clock slips, dry reads).
 
 ## Status
 
