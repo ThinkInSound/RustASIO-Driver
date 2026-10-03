@@ -41,6 +41,12 @@ struct State {
     names: Vec<String>,
     input_names: Vec<String>,
     period: i32,
+    /// Combo index the Mode dropdown opened with — `period` above was
+    /// probed for THIS mode. If the user picks a different mode in the
+    /// same panel session, the buffer combo's multiplier (computed from
+    /// that now-stale period) no longer names a legal size for the new
+    /// mode's real period, so apply_from_controls must not send it.
+    opened_mode_idx: usize,
 }
 
 const REFRESH_TIMER: usize = 1;
@@ -67,7 +73,20 @@ fn apply_from_controls() {
             _ => None,
         };
         let mode = ["auto", "exclusive", "shared"][mi];
-        let buffer = s.period * [1, 2, 4][bi];
+        // The buffer combo's multiplier was computed against the period
+        // this panel probed at open time. Switching mode in the same
+        // session makes that period stale — a different mode can (and
+        // usually does) run at a different period, so the absolute frame
+        // count would no longer be a legal 1x/2x/4x of anything and
+        // createBuffers would reject it (symptom: buffer silently stuck
+        // at the new mode's 1x default). Omit it instead and let the
+        // engine's own default apply; the buffer picker is only trustworthy
+        // for the mode the panel was opened with.
+        let buffer = if mi == s.opened_mode_idx {
+            Some(s.period * [1, 2, 4][bi])
+        } else {
+            None
+        };
         crate::write_user_config(device, input, mode, buffer);
     }
 }
@@ -287,14 +306,15 @@ pub fn show(
         for m in ["auto (exclusive, shared fallback)", "exclusive", "shared"] {
             add(mode, m);
         }
+        let opened_mode_idx = match current_mode {
+            crate::wasapi::MODE_EXCLUSIVE => 1,
+            crate::wasapi::MODE_SHARED => 2,
+            _ => 0,
+        };
         SendMessageW(
             mode,
             CB_SETCURSEL,
-            match current_mode {
-                crate::wasapi::MODE_EXCLUSIVE => 1,
-                crate::wasapi::MODE_SHARED => 2,
-                _ => 0,
-            },
+            opened_mode_idx,
             0,
         );
 
@@ -319,6 +339,7 @@ pub fn show(
                 names,
                 input_names,
                 period,
+                opened_mode_idx: opened_mode_idx as usize,
             });
         }
 

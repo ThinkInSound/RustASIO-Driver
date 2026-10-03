@@ -349,12 +349,15 @@ fn input_disabled() -> bool {
 
 /// Rewrite the config with the panel's picks. Known keys are replaced, any
 /// other lines preserved; no device means "follow the Windows default".
-fn write_user_config(device: Option<&str>, input: Option<&str>, mode: &str, buffer: i32) {
+fn write_user_config(device: Option<&str>, input: Option<&str>, mode: &str, buffer: Option<i32>) {
     let Some(profile) = std::env::var_os("USERPROFILE") else { return };
     let mut path = std::path::PathBuf::from(profile);
     path.push("RustASIO.toml");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut lines = vec![format!("mode = \"{mode}\""), format!("buffer = {buffer}")];
+    let mut lines = vec![format!("mode = \"{mode}\"")];
+    if let Some(b) = buffer {
+        lines.push(format!("buffer = {b}"));
+    }
     if let Some(d) = device {
         lines.push(format!("device = \"{d}\""));
     }
