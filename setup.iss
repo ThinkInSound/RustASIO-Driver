@@ -15,8 +15,8 @@ AppPublisher=ThinkInSound
 AppPublisherURL=https://github.com/ThinkInSound/RustASIO-Driver
 ; Registration writes HKLM (COM CLSID + ASIO discovery hive) — must elevate
 PrivilegesRequired=admin
-ArchitecturesAllowed=x64
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 DefaultDirName={commonpf64}\{#AppName}
 DisableProgramGroupPage=yes
 OutputDir=installer
