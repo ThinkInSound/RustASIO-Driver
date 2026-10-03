@@ -182,7 +182,7 @@ pub fn show(
         }
 
         let font = GetStockObject(DEFAULT_GUI_FONT);
-        let mut set_font = |h: HWND| {
+        let set_font = |h: HWND| {
             SendMessageW(h, WM_SETFONT, font as usize, 1);
         };
         let mk = |class: &str, text: &str, style: u32, x, y, w, h, id: usize| {

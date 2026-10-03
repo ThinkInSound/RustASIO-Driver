@@ -1,0 +1,8 @@
+; COM entry points only — nothing links against rustasio.dll via an import
+; library (hosts load it through the ASIO/COM registry and GetProcAddress),
+; so PRIVATE suppresses generating one and silences link.exe's LNK4104.
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE
+    DllRegisterServer PRIVATE
+    DllUnregisterServer PRIVATE

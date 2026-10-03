@@ -22,4 +22,11 @@ fn main() {
     // on any rebuild anyway since build.rs reruns with the crate.
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=src");
+
+    // The 4 COM entry points are exported for the loader (GetProcAddress),
+    // never linked against via an import lib — PRIVATE in the .def tells
+    // link.exe not to generate one, silencing LNK4104.
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    println!("cargo:rustc-link-arg=/DEF:{manifest_dir}\\rustasio.def");
+    println!("cargo:rerun-if-changed=rustasio.def");
 }
