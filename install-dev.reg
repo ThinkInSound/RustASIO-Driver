@@ -1,0 +1,17 @@
+Windows Registry Editor Version 5.00
+
+; Registers the DEV build (target\release\rustasio.dll) directly, bypassing
+; DllRegisterServer. Double-click and accept the UAC prompt.
+; To point at an installed build instead, edit the InProcServer32 path.
+; Undo: install-dev-uninstall.reg
+
+[HKEY_CLASSES_ROOT\CLSID\{8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB}]
+@="RustASIO"
+
+[HKEY_CLASSES_ROOT\CLSID\{8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB}\InProcServer32]
+@="D:\\myApps\\RustASIO\\target\\release\\rustasio.dll"
+"ThreadingModel"="Both"
+
+[HKEY_LOCAL_MACHINE\SOFTWARE\ASIO\RustASIO]
+"CLSID"="{8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB}"
+"Description"="RustASIO"
