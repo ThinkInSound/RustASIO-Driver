@@ -8,7 +8,7 @@
 #![allow(non_snake_case)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use windows_sys::core::GUID;
@@ -69,6 +69,18 @@ const IID_IAUDIO_CAPTURE_CLIENT: GUID = GUID {
     data3: 0x48A0,
     data4: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17],
 };
+const IID_IUNKNOWN: GUID = GUID {
+    data1: 0x00000000,
+    data2: 0x0000,
+    data3: 0x0000,
+    data4: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+};
+const IID_IMM_NOTIFICATION_CLIENT: GUID = GUID {
+    data1: 0x7991EEC9,
+    data2: 0x7E89,
+    data3: 0x4D85,
+    data4: [0x83, 0x90, 0x6C, 0x70, 0x3C, 0xEC, 0x60, 0xC0],
+};
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID {
     data1: 0x00000003,
     data2: 0x0000,
@@ -83,6 +95,8 @@ const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID {
 };
 
 const E_DRIVER: HRESULT = 0x80004005u32 as i32; // generic failure marker
+const E_POINTER: HRESULT = 0x80004003u32 as i32;
+const E_NOINTERFACE: HRESULT = 0x80004002u32 as i32;
 const CLSCTX_ALL: u32 = 0x17;
 const E_RENDER: i32 = 0; // eRender
 const E_CAPTURE: i32 = 1; // eCapture
@@ -175,7 +189,11 @@ struct IMMDeviceEnumeratorVtbl {
         unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void) -> HRESULT,
     GetDefaultAudioEndpoint:
         unsafe extern "system" fn(*mut c_void, i32, i32, *mut *mut c_void) -> HRESULT,
-    // remaining slots unused
+    GetDevice: unsafe extern "system" fn(*mut c_void, *const u16, *mut *mut c_void) -> HRESULT,
+    RegisterEndpointNotificationCallback:
+        unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    UnregisterEndpointNotificationCallback:
+        unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
 }
 
 #[repr(C)]
@@ -239,6 +257,166 @@ struct IPropertyStoreVtbl {
         *mut PropVariant,
     ) -> HRESULT,
     // SetValue/Commit unused
+}
+
+// ── default-device-changed notification ───────────────────────────────────────
+//
+// Windows calls into these, we never call through them — so unlike every
+// other vtable in this file, this one does the real work rather than getting
+// com_call!'d. Registered once for the DLL's lifetime (see
+// ensure_default_device_notifications); engines wire/unwire themselves via
+// set_reset_notifier so a callback landing with no live engine is a silent
+// no-op instead of a stale fn pointer call.
+
+#[repr(C)]
+struct IMMNotificationClientVtbl {
+    iunk: IUnknownPrefix,
+    OnDeviceStateChanged: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HRESULT,
+    OnDeviceAdded: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
+    OnDeviceRemoved: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
+    OnDefaultDeviceChanged:
+        unsafe extern "system" fn(*mut c_void, i32, i32, *const u16) -> HRESULT,
+    OnPropertyValueChanged:
+        unsafe extern "system" fn(*mut c_void, *const u16, PropertyKey) -> HRESULT,
+}
+
+/// Raw `asio_message` fn pointer of the currently-live engine, or 0 when no
+/// engine is running. Set by set_reset_notifier/clear_reset_notifier, read
+/// by the notification callback — the only channel between a COM callback
+/// thread we don't own and the engine's own asio_message pointer.
+static NOTIFY_ASIO_MESSAGE: AtomicUsize = AtomicUsize::new(0);
+/// True when the live engine is following "Windows default" rather than a
+/// pinned device substring — only then does a default-device change mean
+/// anything to us.
+static NOTIFY_TRACK_DEFAULT: AtomicBool = AtomicBool::new(false);
+static NOTIFY_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Give the notification callback the live engine's asio_message pointer
+/// (as a raw usize — it's only ever transmuted back to the exact fn type it
+/// came from) and whether this engine is tracking the Windows default.
+/// Called from createBuffers, same place the config watcher starts.
+pub fn set_reset_notifier(asio_message: usize, track_default: bool) {
+    NOTIFY_TRACK_DEFAULT.store(track_default, Ordering::Release);
+    NOTIFY_ASIO_MESSAGE.store(asio_message, Ordering::Release);
+}
+
+/// Disarm the notifier. Called from stop()/disposeBuffers() and Engine::drop
+/// so a callback arriving after teardown never calls into a dead host
+/// pointer — same caution as every other asio_message call site here.
+pub fn clear_reset_notifier() {
+    NOTIFY_ASIO_MESSAGE.store(0, Ordering::Release);
+}
+
+unsafe extern "system" fn notify_query_interface(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    if crate::guid_eq(&*riid, &IID_IUNKNOWN) || crate::guid_eq(&*riid, &IID_IMM_NOTIFICATION_CLIENT)
+    {
+        *ppv = this;
+        0
+    } else {
+        *ppv = std::ptr::null_mut();
+        E_NOINTERFACE
+    }
+}
+
+// Static object, never destroyed — AddRef/Release are no-ops by design.
+unsafe extern "system" fn notify_add_ref(_this: *mut c_void) -> u32 {
+    1
+}
+unsafe extern "system" fn notify_release(_this: *mut c_void) -> u32 {
+    1
+}
+unsafe extern "system" fn notify_on_device_state_changed(
+    _this: *mut c_void,
+    _id: *const u16,
+    _state: u32,
+) -> HRESULT {
+    0
+}
+unsafe extern "system" fn notify_on_device_added(_this: *mut c_void, _id: *const u16) -> HRESULT {
+    0
+}
+unsafe extern "system" fn notify_on_device_removed(_this: *mut c_void, _id: *const u16) -> HRESULT {
+    0
+}
+unsafe extern "system" fn notify_on_property_value_changed(
+    _this: *mut c_void,
+    _id: *const u16,
+    _key: PropertyKey,
+) -> HRESULT {
+    0
+}
+
+/// The one callback that matters: Windows' default render endpoint changed
+/// while we're following it. Fire the same kAsioResetRequest the render
+/// thread uses on device loss, so the host reopens us bound to the new
+/// default instead of the stream silently staying on the old device.
+unsafe extern "system" fn notify_on_default_device_changed(
+    _this: *mut c_void,
+    flow: i32,
+    _role: i32,
+    _default_device_id: *const u16,
+) -> HRESULT {
+    if flow == E_RENDER && NOTIFY_TRACK_DEFAULT.load(Ordering::Acquire) {
+        let ptr = NOTIFY_ASIO_MESSAGE.swap(0, Ordering::AcqRel);
+        if ptr != 0 {
+            let msg: unsafe extern "system" fn(i32, i32, *mut c_void, *mut f64) -> i32 =
+                std::mem::transmute(ptr);
+            msg(K_ASIO_RESET_REQUEST, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        }
+    }
+    0
+}
+
+static NOTIFY_VTBL: IMMNotificationClientVtbl = IMMNotificationClientVtbl {
+    iunk: IUnknownPrefix {
+        QueryInterface: notify_query_interface,
+        AddRef: notify_add_ref,
+        Release: notify_release,
+    },
+    OnDeviceStateChanged: notify_on_device_state_changed,
+    OnDeviceAdded: notify_on_device_added,
+    OnDeviceRemoved: notify_on_device_removed,
+    OnDefaultDeviceChanged: notify_on_default_device_changed,
+    OnPropertyValueChanged: notify_on_property_value_changed,
+};
+// ComObj's raw vtable pointer isn't Sync by default; this one is genuinely
+// immutable (fn pointers only) and never mutated after construction.
+struct SyncComObj(ComObj);
+unsafe impl Sync for SyncComObj {}
+static NOTIFY_OBJ: SyncComObj = SyncComObj(ComObj {
+    vtbl: &NOTIFY_VTBL as *const IMMNotificationClientVtbl as *const c_void,
+});
+
+/// Registers NOTIFY_OBJ for default-device-changed events, once for the
+/// DLL's lifetime. Idempotent; safe to call from every createBuffers.
+pub fn ensure_default_device_notifications() {
+    if NOTIFY_REGISTERED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
+        let owns_com = hr == 0;
+        if let Ok(enumerator) = make_enumerator() {
+            com_call!(enumerator, IMMDeviceEnumeratorVtbl, RegisterEndpointNotificationCallback,
+                &NOTIFY_OBJ.0 as *const ComObj as *mut c_void);
+            // Deliberately not released: the enumerator must outlive the
+            // registration, and this object lives for the DLL's lifetime
+            // anyway (same leak-on-purpose as every other process-lifetime
+            // COM object here).
+        } else {
+            NOTIFY_REGISTERED.store(false, Ordering::Release); // let a later call retry
+        }
+        if owns_com {
+            CoUninitialize();
+        }
+    }
 }
 
 #[repr(C)]

@@ -261,6 +261,7 @@ impl Drop for Engine {
         // Signal only — waiting here could run inside host teardown paths.
         self.running.store(false, Ordering::Release);
         self.watcher_stop.store(true, Ordering::Release);
+        wasapi::clear_reset_notifier();
     }
 }
 
@@ -988,6 +989,16 @@ unsafe extern "system" fn drv_create_buffers(
     let base_device = config_device();
     let base_input = config_input_device();
     let base_buffer = preferred_frames(PERIOD_FRAMES.load(Ordering::Acquire) as i32);
+
+    // Windows-level counterpart to the config watcher above: if this engine
+    // is following "Windows default" (no device override) and the user
+    // switches the system default output, the watcher's config-file poll
+    // never notices (config_device() is still empty) and the stream would
+    // silently keep rendering to the old endpoint. The notification
+    // callback catches that the instant Windows reports it.
+    wasapi::ensure_default_device_notifications();
+    wasapi::set_reset_notifier(cbs.asio_message as usize, base_device.is_empty());
+
     std::thread::spawn(move || {
         let mut ticks = 0u32;
         loop {
