@@ -42,8 +42,7 @@ clock slips, dry reads).
 
 Core driver (COM shell, WASAPI shared + exclusive, full duplex, rate
 switching, buffer sizing, device picker, native panel, installer) is
-feature-complete and in daily use. See `CLAUDE.md` for the detailed
-milestone log if you have it locally (it's gitignored — project-internal).
+feature-complete and in daily use. 
 
 Next up: multichannel (>2ch) output, WASAPI notification callbacks in more
 places, and a license review before any public/signed release.
