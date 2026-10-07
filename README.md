@@ -1,77 +1,202 @@
+<div align="center">
+
 # RustASIO
 
-A from-scratch x64 ASIO driver for Windows, written in Rust. It replaces the
-usual ASIO → PortAudio → WASAPI bridge (what [FlexASIO](https://github.com/dechamps/FlexASIO)
-does) with a direct ASIO → WASAPI path: no intermediate ring buffers, the
-WASAPI event thread calls the host's `bufferSwitch` directly.
+### Low-latency audio for Windows — with the interface you already own.
 
-Built for [Ableton Live](https://www.ableton.com/) 12, but speaks the plain
-ASIO protocol so any ASIO host should work.
+*A free ASIO driver that talks straight to Windows audio, no middleman.*
 
-**Why**: shave latency off FlexASIO's tuned floor (~15–20 ms round-trip) by
-cutting out PortAudio's buffering entirely. Validated on real hardware: an
-AudioBox USB iTwo sustains its 144-frame minimum for **~13 ms RT** in
-exclusive mode.
+<br>
 
-## Features
+[![Download for Windows](https://img.shields.io/badge/Download_for-Windows-5ea8ff?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/ThinkInSound/RustASIO-Driver/releases/tag/v0.1.3)
 
-- **WASAPI shared and exclusive** modes, auto-negotiated with fallback
-  (exclusive → shared if the endpoint refuses, e.g. Bluetooth devices)
-- **Full duplex** — every capture channel exposed as its own ASIO input,
-  clock-drift compensated against the render clock
-- **Configurable ASIO buffer size** — 1×/2×/4× the device's native period,
-  software-aggregated so the WASAPI side always runs at its happiest period
-- **Sample rate switching**, live, from the panel or host
-- **Device picker** for both output and input, independent of each other
-- **Native control panel** (no Steinberg SDK UI dependencies) — device,
-  mode, and buffer size, with live status: underruns, clock slips, dry reads
-- **Live reconfiguration** — a config-file watcher and a Windows
-  default-device-change listener both trigger a clean host-driven reopen,
-  no DAW restart needed
-- Windows installer (Inno Setup) for a proper Program Files install
+![Windows 10/11 x64](https://img.shields.io/badge/Windows-10_%2F_11_x64-0078d4?style=flat-square)
+![Tested in Ableton Live 12](https://img.shields.io/badge/Tested_in-Ableton_Live_12-000000?style=flat-square)
+![13 ms round trip](https://img.shields.io/badge/Round_trip-as_low_as_13_ms-3fc8a0?style=flat-square)
 
-## Screenshots
+</div>
 
-![Control panel](docs/screenshot-panel.png)
+<br>
 
-The native control panel (no Electron, no webview — plain Win32): device
-and mode pickers, buffer size, and live status (underruns, late switches,
-clock slips, dry reads).
+<p align="center"><img src="docs/screenshot-panel.png" alt="The RustASIO settings panel" width="500"></p>
 
-## Status
+<br>
 
-Core driver (COM shell, WASAPI shared + exclusive, full duplex, rate
-switching, buffer sizing, device picker, native panel, installer) is
-feature-complete and in daily use. 
+## What is RustASIO?
 
-Next up: multichannel (>2ch) output, WASAPI notification callbacks in more
-places, and a license review before any public/signed release.
+When you play a note on a MIDI keyboard or sing into a mic, there's a short delay before you hear it back through your speakers. That delay is **latency** — and if it's too long, playing in time feels like wading through mud.
 
-## Building
+Music software on Windows gets low latency through **ASIO drivers**. Big-name audio interfaces ship their own. But if you're using **built-in laptop audio, a class-compliant USB interface, a mixer with a USB port, or a device whose maker never wrote an ASIO driver**, you've been stuck with workarounds like ASIO4ALL or FlexASIO.
+
+**RustASIO is a replacement for those workarounds.** It connects your DAW directly to Windows' own low-latency audio path, cutting out the extra buffering the other options add along the way.
+
+What that means in practice:
+
+- 🎹 **Play software instruments live** without the lag that throws your timing off
+- 🎙️ **Monitor yourself through effects** while you record
+- 🔌 **Works with the interface you already have** — no driver from the manufacturer needed
+- 🎛️ **A simple settings panel** — pick your device, pick a buffer size, done. Changes apply instantly, no DAW restart
+
+---
+
+## Get started
+
+1. **[Download `RustASIO-Setup.exe`](https://github.com/ThinkInSound/RustASIO-Driver/releases/tag/v0.1.3)**
+2. Run it and click **Yes** when Windows asks for permission — installing a driver needs administrator rights
+3. **Restart your DAW**, then pick RustASIO as your audio driver (below)
+
+> **"Windows protected your PC"?** That's expected. RustASIO is free and isn't signed with a paid code-signing certificate, so SmartScreen doesn't recognise it yet. Click **More info → Run anyway**. You only need to do this once.
+
+### In Ableton Live
+
+1. **Preferences → Audio**
+2. **Driver Type:** `ASIO`
+3. **Audio Device:** `RustASIO`
+4. Click **Hardware Setup** to open the RustASIO panel — that's where you set your buffer size (Live hands buffer size over to the driver)
+
+### In other DAWs
+
+Any program with an ASIO option should list **RustASIO** — look in its audio or device preferences. The settings panel opens from your DAW's "ASIO control panel" / "Hardware setup" / "Driver settings" button.
+
+---
+
+## The settings panel
+
+| Setting | What it does |
+|---|---|
+| **Output device** | Where your sound goes. `(Windows default)` follows whatever Windows is using. |
+| **Input device** | Your mic or line input. Every channel shows up in your DAW as its own input (`In 1`, `In 2`, …). Choose `(disabled)` if you only need playback. |
+| **Mode** | How RustASIO shares the device with other apps — see below. |
+| **Buffer size** | Smaller = less delay, more work for your computer. Start at the smallest; if you hear crackles, step up one. |
+
+Hit **Apply** and your DAW picks up the change within about a second — no restart.
+
+### Which mode should I use?
+
+- **Auto** *(recommended)* — tries Exclusive, quietly falls back to Shared if your device won't allow it.
+- **Exclusive** — RustASIO takes the device all to itself for the **lowest possible latency**. Other apps (YouTube, Spotify, notification sounds) go quiet on that device while your DAW is running.
+- **Shared** — plays nicely alongside other apps through the normal Windows mixer. More latency, and the sample rate follows whatever Windows is set to — but nothing else gets interrupted.
+
+> 💡 Exclusive mode only silences other apps if the device you picked in RustASIO is **the same one Windows is using** as its default output (Settings → System → Sound → Output). If they differ, both will play at once.
+
+### Reading the status lines
+
+The top of the panel shows what's actually running — device, mode, sample rate and buffer size — plus four counters. **All four should sit at or near zero**:
+
+| Counter | If it's climbing… |
+|---|---|
+| **Underruns** | Audio stalled and dropped out. Try a bigger buffer. |
+| **Late** | Your project couldn't finish processing in time. Bigger buffer, or freeze some heavy tracks. |
+| **Slips** | Tiny invisible corrections keeping a separate input device in sync with your output. A slow trickle is normal when input and output are different devices. |
+| **Dry** | The input briefly ran out of audio. Usually means input and output are on different devices — try picking both on the same interface. |
+
+---
+
+## How low does it go?
+
+Round-trip latency measured in Ableton Live 12 at 48 kHz, full duplex (audio in *and* out):
+
+| Device | Round trip |
+|---|---|
+| PreSonus AudioBox USB iTwo | **13 ms** |
+| Realtek onboard (laptop/desktop built-in) | **20 ms** |
+| Focusrite Scarlett (class-compliant mode) | 48 ms ¹ |
+| *FlexASIO, best-case tuning, for comparison* | *15–20 ms* |
+
+¹ *Some USB interfaces advertise a faster speed than they can actually sustain. RustASIO checks this when it starts and automatically steps up to the smallest buffer the device really keeps up with, instead of crackling.*
+
+---
+
+## Troubleshooting
+
+**RustASIO isn't in my DAW's device list**
+Restart the DAW after installing. If it's still missing, run the installer again — if it showed an error about registration, reboot first (an open DAW can hold the old driver file).
+
+**Crackles, pops or dropouts**
+Open the panel and pick the next buffer size up. Watch the **Underruns** and **Late** counters — if they stop climbing, you've found your setting.
+
+**Other apps are still playing in Exclusive mode**
+The device picked in RustASIO isn't the one Windows is using as its default output. Make them match, or pick `(Windows default)` in the panel.
+
+**No sound from my mic**
+Check **Input device** in the panel. Then check Windows isn't blocking it: Settings → Privacy & security → Microphone → *Let desktop apps access your microphone* must be **on**.
+
+**Bluetooth headphones**
+They work, but Bluetooth can't do Exclusive mode and adds a lot of delay on its own. Fine for listening back — use wired headphones or speakers for playing and recording.
+
+**Changing sample rate**
+Do it from your DAW. In Exclusive mode RustASIO supports 44.1 kHz up to 192 kHz where your hardware does. In Shared mode the rate follows Windows' sound settings.
+
+### Uninstalling
+
+Settings → Apps → **RustASIO** → Uninstall. Your panel settings (`%USERPROFILE%\RustASIO.toml`) are left behind in case you reinstall — delete that file if you want a completely clean slate.
+
+---
+
+## Under the hood
+
+*For developers and the curious.*
+
+RustASIO is an in-process COM driver (`cdylib`) written in Rust against raw `windows-sys` bindings. Instead of going ASIO → PortAudio → WASAPI like FlexASIO, it goes ASIO → WASAPI directly: the WASAPI event thread calls the host's `bufferSwitch` itself and copies between the ASIO double-buffers and the endpoint buffer, with no intermediate ring buffer on the output path.
+
+- **WASAPI exclusive and shared** (IAudioClient3), event-driven, allocation-free render loop; exclusive negotiates F32 → 24-in-32 → 16-bit
+- **Throughput probation** after start: devices whose event pacing can't sustain their advertised minimum period are escalated (period doubled) until stable, and the floor is cached
+- **Buffer aggregation**: ASIO buffer = 1×/2×/4× the device period; k>1 pipelines the host one buffer ahead so it gets the full buffer duration to render
+- **Full duplex** with per-channel inputs and watermark drift compensation for cross-device clocks
+- **Live reconfiguration**: a config watcher plus an `IMMNotificationClient` default-device listener both trigger `kAsioResetRequest`
+- **Honest `getLatencies`** computed from the real session geometry
+
+### Building
 
 ```
-cargo build --release
+cargo build --release                         # dev build (panel shows git stamp + DLL path)
+cargo build --release --no-default-features   # official build
 ```
 
-Output: `target\release\rustasio.dll`.
+Output: `target\release\rustasio.dll`. The C runtime is linked statically, so no VC++ redistributable is needed.
 
-## Installing (dev loop)
+### Installer
 
 ```
-register.bat      # self-elevates, runs regsvr32 against the release DLL
-unregister.bat     # tears it back out
+cargo build --release --no-default-features
+ISCC setup.iss                                # → installer\RustASIO-Setup.exe
 ```
 
-Or, for a direct registry edit that bypasses `DllRegisterServer` entirely,
-`install-dev.reg` / `install-dev-uninstall.reg` (double-click, accept UAC).
+Requires [Inno Setup 6](https://jrsoftware.org/isinfo.php). Always build the installer from the `--no-default-features` DLL — the dev build shows its local path in the panel.
 
-Configuration lives at `%USERPROFILE%\RustASIO.toml`, editable by hand or
-through the driver's own control panel (Ableton: Preferences → Audio →
-Hardware Setup). Changes apply live — no DAW restart required.
+### Dev loop
 
-## License / status note
+```
+register.bat      # self-elevates, regsvr32 against target\release
+unregister.bat    # removes it again
+```
 
-This project transcribes the ASIO protocol as a set of hand-verified facts
-(vtable layout, error codes, registration requirements) rather than building
-against the Steinberg ASIO SDK headers. It's currently for private/local
-use; any public release would need a license review first.
+`install-dev.reg` / `install-dev-uninstall.reg` write the registry keys directly (bypassing `DllRegisterServer`) — edit the DLL path inside first. Note that running the installer re-points registration at Program Files; re-run `register.bat` to go back to your dev build.
+
+### Config file
+
+`%USERPROFILE%\RustASIO.toml` — written by the panel, safe to edit by hand:
+
+```toml
+mode = "auto"            # auto | exclusive | shared
+buffer = 144             # frames; snapped to 1×/2×/4× the device period
+device = "Speakers"      # case-insensitive substring of the output name; omit for Windows default
+input_device = "none"    # substring of the input name, "none" to disable; omit for default
+```
+
+### Status
+
+Core driver is feature-complete and in daily use. Next up: multichannel (>2 ch) output, and a license review before any public release.
+
+---
+
+## Credits & license
+
+Built by **[ThinkInSound](https://github.com/ThinkInSound)**.
+
+The ASIO interface is implemented from documented protocol behaviour rather than the Steinberg ASIO SDK headers. *ASIO is a trademark and software of Steinberg Media Technologies GmbH.* RustASIO is currently for personal use; a license review is pending before public release.
+
+<div align="center">
+<br>
+<sub>Made for people who'd rather play in time than wait for their audio to catch up.</sub>
+</div>

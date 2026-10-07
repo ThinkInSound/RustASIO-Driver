@@ -4,7 +4,7 @@
 ; Output: installer\RustASIO-Setup.exe
 
 #define AppName "RustASIO"
-#define AppVersion "0.1.0"
+#define AppVersion "0.1.3"
 #define DllName "rustasio.dll"
 
 [Setup]

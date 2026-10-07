@@ -260,14 +260,14 @@ pub fn show(
              Windows' own default output (Settings \u{2192} Sound \u{2192} Output).",
             0,
             12,
-            262,
+            266,
             460,
-            24,
+            30,
             0,
         );
-        let b_ok = mk("BUTTON", "OK", WS_TABSTOP, 200, 288, 80, 26, IDC_OK);
-        let b_apply = mk("BUTTON", "Apply", WS_TABSTOP, 290, 288, 80, 26, IDC_APPLY);
-        let b_cancel = mk("BUTTON", "Cancel", WS_TABSTOP, 380, 288, 80, 26, IDC_CANCEL);
+        let b_ok = mk("BUTTON", "OK", WS_TABSTOP, 200, 306, 80, 26, IDC_OK);
+        let b_apply = mk("BUTTON", "Apply", WS_TABSTOP, 290, 306, 80, 26, IDC_APPLY);
+        let b_cancel = mk("BUTTON", "Cancel", WS_TABSTOP, 380, 306, 80, 26, IDC_CANCEL);
         for h in [
             status_ctl, l1, device, l_in, input, l2, mode, l3, buffer, note, b_ok, b_apply,
             b_cancel,
