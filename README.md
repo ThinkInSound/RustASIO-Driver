@@ -4,7 +4,7 @@
 
 ### Low-latency audio for Windows — with the interface you already own.
 
-*A free ASIO driver that talks straight to Windows audio, no middleman.*
+*A free ASIO driver that talks straight to Windows audio, written in Rust.*
 
 <br>
 
