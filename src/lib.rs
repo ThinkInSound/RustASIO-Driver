@@ -20,15 +20,14 @@ use std::time::Duration;
 
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HMODULE, MAX_PATH, WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HMODULE, WIN32_ERROR,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT,
-    HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 // ── identity ──────────────────────────────────────────────────────────────────
@@ -310,6 +309,9 @@ fn config_value(key: &str) -> Option<String> {
     let mut path = std::path::PathBuf::from(std::env::var_os("USERPROFILE")?);
     path.push("RustASIO.toml");
     let text = std::fs::read_to_string(path).ok()?;
+    // Editors that save "UTF-8 with BOM" would otherwise hide the first key
+    // (write_user_config puts `mode` there) behind U+FEFF, which trim() keeps.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     for line in text.lines() {
         let line = line.trim();
         if let Some(value) = line.strip_prefix(key) {
@@ -354,6 +356,7 @@ fn write_user_config(device: Option<&str>, input: Option<&str>, mode: &str, buff
     let mut path = std::path::PathBuf::from(profile);
     path.push("RustASIO.toml");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = existing.strip_prefix('\u{feff}').unwrap_or(&existing);
     let mut lines = vec![format!("mode = \"{mode}\"")];
     if let Some(b) = buffer {
         lines.push(format!("buffer = {b}"));
@@ -1289,9 +1292,12 @@ fn dll_path() -> Option<String> {
         {
             return None;
         }
-        let mut buf = [0u16; MAX_PATH as usize];
+        // Long-path-safe: a custom install dir can exceed MAX_PATH, and a
+        // truncated path registered as InProcServer32 would silently point
+        // COM at a file that doesn't exist.
+        let mut buf = vec![0u16; 32_768];
         let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32);
-        if n == 0 {
+        if n == 0 || n as usize >= buf.len() {
             return None;
         }
         Some(String::from_utf16_lossy(&buf[..n as usize]))
@@ -1353,18 +1359,21 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
     // don't let it masquerade as "not elevated".
     let Some(path) = dll_path() else { return E_UNEXPECTED };
 
-    // COM hive: how the loader finds the DLL from the CLSID.
-    let clsid_key = format!("CLSID\\{CLSID_STR}");
-    let inproc_key = format!("CLSID\\{CLSID_STR}\\InProcServer32");
+    // COM hive: how the loader finds the DLL from the CLSID. Written to
+    // HKLM\SOFTWARE\Classes explicitly rather than through the HKCR merged
+    // view, which redirects to the per-user hive whenever that user already
+    // has the key — a machine-wide driver must never land per-user.
+    let clsid_key = format!("SOFTWARE\\Classes\\CLSID\\{CLSID_STR}");
+    let inproc_key = format!("SOFTWARE\\Classes\\CLSID\\{CLSID_STR}\\InProcServer32");
     // ASIO hive: how hosts discover the driver exists.
     let asio_key = format!("SOFTWARE\\ASIO\\{DRIVER_NAME}");
 
     // Sequential so we return the *first* failure (usually ERROR_ACCESS_DENIED
     // on the first HKLM write when regsvr32 wasn't elevated).
     let steps: [(HKEY, &str, Option<&str>, &str); 5] = [
-        (HKEY_CLASSES_ROOT, &clsid_key, None, DRIVER_NAME),
-        (HKEY_CLASSES_ROOT, &inproc_key, None, &path),
-        (HKEY_CLASSES_ROOT, &inproc_key, Some("ThreadingModel"), "Both"),
+        (HKEY_LOCAL_MACHINE, &clsid_key, None, DRIVER_NAME),
+        (HKEY_LOCAL_MACHINE, &inproc_key, None, &path),
+        (HKEY_LOCAL_MACHINE, &inproc_key, Some("ThreadingModel"), "Both"),
         (HKEY_LOCAL_MACHINE, &asio_key, Some("CLSID"), CLSID_STR),
         (HKEY_LOCAL_MACHINE, &asio_key, Some("Description"), DRIVER_NAME),
     ];
@@ -1379,7 +1388,7 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
 
 #[no_mangle]
 pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
-    let clsid_key = wide(&format!("CLSID\\{CLSID_STR}"));
+    let clsid_key = wide(&format!("SOFTWARE\\Classes\\CLSID\\{CLSID_STR}"));
     let asio_key = wide(&format!("SOFTWARE\\ASIO\\{DRIVER_NAME}"));
     // Already-absent is a success for unregister — running it twice must not error.
     let norm = |st: WIN32_ERROR| {
@@ -1389,7 +1398,7 @@ pub unsafe extern "system" fn DllUnregisterServer() -> HRESULT {
             st
         }
     };
-    let a = norm(RegDeleteTreeW(HKEY_CLASSES_ROOT, clsid_key.as_ptr()));
+    let a = norm(RegDeleteTreeW(HKEY_LOCAL_MACHINE, clsid_key.as_ptr()));
     let b = norm(RegDeleteTreeW(HKEY_LOCAL_MACHINE, asio_key.as_ptr()));
     hresult_from_win32(if a != ERROR_SUCCESS { a } else { b })
 }

@@ -5,10 +5,10 @@ Windows Registry Editor Version 5.00
 ; To point at an installed build instead, edit the InProcServer32 path.
 ; Undo: install-dev-uninstall.reg
 
-[HKEY_CLASSES_ROOT\CLSID\{8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB}]
+[HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB}]
 @="RustASIO"
 
-[HKEY_CLASSES_ROOT\CLSID\{8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB}\InProcServer32]
+[HKEY_LOCAL_MACHINE\SOFTWARE\Classes\CLSID\{8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB}\InProcServer32]
 @="D:\\myApps\\RustASIO\\target\\release\\rustasio.dll"
 "ThreadingModel"="Both"
 

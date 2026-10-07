@@ -147,6 +147,13 @@ pub fn show(
     current_buffer: i32,
 ) {
     unsafe {
+        // Layout is fixed 96-DPI pixels. Hosts like Ableton are per-monitor
+        // DPI aware, and this thread would inherit that — on a 150%/200%
+        // display the panel came out tiny. Opting this thread (only) out
+        // lets Windows scale the whole window; GDISCALED keeps text crisp.
+        windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
+            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED,
+        );
         let hinst = GetModuleHandleW(std::ptr::null());
         let class_name = wide("RustASIOPanel");
         let wc = WNDCLASSW {

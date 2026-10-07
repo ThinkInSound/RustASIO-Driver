@@ -14,9 +14,13 @@ use std::sync::Arc;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
+    CoCreateInstance, CoIncrementMTAUsage, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    COINIT_MULTITHREADED, CO_MTA_USAGE_COOKIE,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleHandleExW, GetProcAddress, LoadLibraryW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_PIN,
+};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForSingleObject,
@@ -360,10 +364,13 @@ unsafe extern "system" fn notify_on_property_value_changed(
 unsafe extern "system" fn notify_on_default_device_changed(
     _this: *mut c_void,
     flow: i32,
-    _role: i32,
+    role: i32,
     _default_device_id: *const u16,
 ) -> HRESULT {
-    if flow == E_RENDER && NOTIFY_TRACK_DEFAULT.load(Ordering::Acquire) {
+    // Windows fires once per role. We follow eConsole only — a user changing
+    // just their communications default (headset for calls) must not reset
+    // the DAW's stream.
+    if flow == E_RENDER && role == E_CONSOLE && NOTIFY_TRACK_DEFAULT.load(Ordering::Acquire) {
         let ptr = NOTIFY_ASIO_MESSAGE.swap(0, Ordering::AcqRel);
         if ptr != 0 {
             let msg: unsafe extern "system" fn(i32, i32, *mut c_void, *mut f64) -> i32 =
@@ -404,12 +411,30 @@ pub fn ensure_default_device_notifications() {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr == 0;
         if let Ok(enumerator) = make_enumerator() {
-            com_call!(enumerator, IMMDeviceEnumeratorVtbl, RegisterEndpointNotificationCallback,
+            let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl,
+                RegisterEndpointNotificationCallback,
                 &NOTIFY_OBJ.0 as *const ComObj as *mut c_void);
-            // Deliberately not released: the enumerator must outlive the
-            // registration, and this object lives for the DLL's lifetime
-            // anyway (same leak-on-purpose as every other process-lifetime
-            // COM object here).
+            if hr >= 0 {
+                // Windows now holds a pointer into this DLL's code. A host
+                // that unloads us (CoFreeUnusedLibraries, or FreeLibrary
+                // after switching drivers) would get the next callback
+                // delivered into unmapped memory — pin the module for the
+                // process lifetime. Same reason the MTA must outlive our
+                // CoUninitialize below when the host thread had no COM.
+                let mut module: windows_sys::Win32::Foundation::HMODULE = std::ptr::null_mut();
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                    ensure_default_device_notifications as *const u16,
+                    &mut module,
+                );
+                let mut cookie: CO_MTA_USAGE_COOKIE = std::ptr::null_mut();
+                CoIncrementMTAUsage(&mut cookie);
+            } else {
+                release(enumerator);
+                NOTIFY_REGISTERED.store(false, Ordering::Release);
+            }
+            // On success the enumerator is deliberately not released: it must
+            // outlive the registration, which lives for the process.
         } else {
             NOTIFY_REGISTERED.store(false, Ordering::Release); // let a later call retry
         }
@@ -787,7 +812,7 @@ unsafe fn open_shared(
         || (f.format_tag == WAVE_FORMAT_EXTENSIBLE
             && crate::guid_eq(&f.sub_format, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)
             && f.bits_per_sample == 32);
-    if !is_float || f.channels < 2 {
+    if !is_float || f.channels == 0 {
         CoTaskMemFree(fmt as *const c_void);
         release(client);
         return Err(E_DRIVER); // mix format we don't speak (float32 expected)
@@ -1501,6 +1526,18 @@ unsafe fn write_frames(
     ch: usize,
     fmt: SampleFmt,
 ) {
+    if ch == 1 {
+        // Mono endpoint (hands-free headsets, some USB speakers): downmix.
+        for i in 0..frames {
+            let m = ((*left.add(i) + *right.add(i)) * 0.5).clamp(-1.0, 1.0);
+            match fmt {
+                SampleFmt::F32 => *(dst as *mut f32).add(i) = m,
+                SampleFmt::I24In32 => *(dst as *mut i32).add(i) = ((m * 8_388_607.0) as i32) << 8,
+                SampleFmt::I16 => *(dst as *mut i16).add(i) = (m * 32_767.0) as i16,
+            }
+        }
+        return;
+    }
     match fmt {
         SampleFmt::F32 => {
             let dst = dst as *mut f32;
