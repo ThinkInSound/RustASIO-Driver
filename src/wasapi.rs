@@ -1136,6 +1136,20 @@ struct Ring {
     cap_frames: usize,
     head: usize, // frame index of the oldest frame
     len: usize,  // frames stored
+    /// First real capture packet has landed. Pops before that are the
+    /// stream's start-up pre-roll (silence to the host, expected), not dry
+    /// reads worth counting.
+    delivered: bool,
+    /// Fill level has been pinned to target at a pop since `delivered`
+    /// (re-priming at pop time makes the operating point independent of
+    /// where packets land relative to render events — in shared mode they
+    /// land just before, in exclusive anywhere in the period).
+    synced: bool,
+    /// Slow average of the fill level at pops — what drift compensation
+    /// steers by. A single late/bursty delivery swings the instantaneous
+    /// fill by whole packets and corrects itself when the next packet lands;
+    /// slipping on that just adds hundreds of micro-discontinuities.
+    avg: f32,
 }
 
 impl Ring {
@@ -1147,6 +1161,9 @@ impl Ring {
             cap_frames,
             head: 0,
             len: 0,
+            delivered: false,
+            synced: false,
+            avg: 0.0,
         }
     }
     /// Claim the tail frame slot (evicting the oldest when full); returns the
@@ -1185,6 +1202,32 @@ impl Ring {
     fn pop_drop(&mut self) {
         let _ = self.pop_start();
     }
+    /// Set the fill level to `target` in one move: shed the oldest frames,
+    /// or extend the FRONT with silence (only ever called when everything in
+    /// front of the newest packet is silence or stale anyway). One
+    /// discontinuity instead of a frame-per-switch slip that takes seconds.
+    fn resync_to(&mut self, target: usize) {
+        let target = target.min(self.cap_frames);
+        self.avg = target as f32;
+        while self.len > target {
+            self.pop_drop();
+        }
+        while self.len < target {
+            self.head = (self.head + self.cap_frames - 1) % self.cap_frames;
+            self.len += 1;
+            let s = self.head * self.ch;
+            self.data[s..s + self.ch].fill(0.0);
+        }
+    }
+}
+
+/// Fill-level geometry for the capture ring, in frames (see run_render).
+#[derive(Clone, Copy)]
+struct RingGeom {
+    lo: usize,
+    target: usize,
+    hi: usize,
+    cadence: usize,
 }
 
 /// Move every pending capture packet into the ring, converting to f32.
@@ -1200,24 +1243,27 @@ unsafe fn drain_capture(cap: &CaptureSession, ring: &mut Ring) {
         if com_call!(cap.capture, IAudioCaptureClientVtbl, GetNextPacketSize, &mut packet) < 0
             || packet == 0
         {
-            return;
+            break;
         }
         let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
         let (mut dev_pos, mut qpc_pos) = (0u64, 0u64);
         if com_call!(cap.capture, IAudioCaptureClientVtbl, GetBuffer,
             &mut data, &mut frames, &mut flags, &mut dev_pos, &mut qpc_pos) < 0
         {
-            return;
+            break;
         }
         if frames == 0 {
             // Packet advertised but nothing delivered — consume and bail so
             // the loop can never live-lock on a parked device.
             com_call!(cap.capture, IAudioCaptureClientVtbl, ReleaseBuffer, 0u32);
-            return;
+            break;
         }
         const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
         let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT != 0;
         let keep = ch.min(ring.ch);
+        ring.delivered = true;
+        DIAG_PACKET_MAX.fetch_max(frames, Ordering::AcqRel);
+        DIAG_PACKETS.fetch_add(1, Ordering::AcqRel);
         for i in 0..frames as usize {
             let s = ring.claim_tail();
             for c in 0..keep {
@@ -1382,6 +1428,13 @@ pub static ACTIVE_TOTAL: AtomicU32 = AtomicU32::new(0);
 /// Capture-side device period (frames at the render rate); 0 = no capture.
 /// Input samples wait up to one of these before a packet reaches the ring.
 pub static CAPTURE_PERIOD: AtomicU32 = AtomicU32::new(0);
+/// Ring diagnostics (devinfo panel line): largest capture packet seen,
+/// packet count, and the fill level at pops — the measured truth behind
+/// the geometry assumptions above. Reset per stream.
+pub static DIAG_PACKET_MAX: AtomicU32 = AtomicU32::new(0);
+pub static DIAG_PACKETS: AtomicU64 = AtomicU64::new(0);
+pub static DIAG_FILL_MIN: AtomicU32 = AtomicU32::new(u32::MAX);
+pub static DIAG_FILL_MAX: AtomicU32 = AtomicU32::new(0);
 
 // Host asioMessage selectors used from the render thread (protocol facts).
 const K_ASIO_RESET_REQUEST: i32 = 3;
@@ -1468,16 +1521,43 @@ impl Drop for OwnedEvent {
 
 /// Drift-adjust the ring and pop one ASIO buffer into every host-opened
 /// input channel. Render thread only — the ring is single-owner.
-unsafe fn fill_asio_inputs(p: &RenderParams, ring: &mut Ring, index: i32, ring_hi: usize) {
+unsafe fn fill_asio_inputs(p: &RenderParams, ring: &mut Ring, index: i32, geom: &RingGeom) {
     // Drift compensation: a fast capture clock creeps the fill level up, a
     // slow one bleeds it down. Slip at most one frame per switch to hold the
-    // window.
-    if ring.len > ring_hi {
-        ring.pop_drop();
-        p.ring_drops.fetch_add(1, Ordering::AcqRel);
-    } else if ring.len < p.asio_frames.max(64) as usize / 2 {
-        ring.dup_last();
-        p.ring_drops.fetch_add(1, Ordering::AcqRel);
+    // window. The window must be wider than one packet of arrival jitter or
+    // every packet boundary slips (measured 80 slips/s at k=1, 2026-10-07).
+    // Steer by the slow average, not the instantaneous fill: an engine
+    // hiccup delivers late then bursts, swinging the fill by whole packets
+    // both ways and then cancelling itself — only a sustained offset (clock
+    // drift, 2–3 frames/s) deserves slips. A fill more than a packet beyond
+    // the window is a STEP (render stalled while capture kept landing), not
+    // drift: resync in one move — one discontinuity instead of a frame-per-
+    // switch bleed that lasts seconds (measured 400+ slips per start-up).
+    if ring.delivered && !ring.synced {
+        // Capture starts on its own schedule, later than render, and its
+        // first drain can hand over everything buffered since Start (up to
+        // the 100 ms endpoint buffer in one burst — measured: filled the
+        // ring to capacity). Pin the fill to target ONCE, at the first pop
+        // that sees real data, so the operating point is exactly target
+        // regardless of the start-up race or the packet/event phase.
+        ring.resync_to(geom.target);
+        ring.synced = true;
+    }
+    if ring.delivered {
+        let len = ring.len as u32;
+        DIAG_FILL_MIN.fetch_min(len, Ordering::AcqRel);
+        DIAG_FILL_MAX.fetch_max(len, Ordering::AcqRel);
+        ring.avg += (len as f32 - ring.avg) / 128.0;
+        if ring.len > geom.hi + geom.cadence {
+            ring.resync_to(geom.target);
+            p.ring_drops.fetch_add(1, Ordering::AcqRel);
+        } else if ring.avg > geom.hi as f32 {
+            ring.pop_drop();
+            p.ring_drops.fetch_add(1, Ordering::AcqRel);
+        } else if ring.avg < geom.lo as f32 {
+            ring.dup_last();
+            p.ring_drops.fetch_add(1, Ordering::AcqRel);
+        }
     }
     let half = index as usize;
     for i in 0..p.asio_frames as usize {
@@ -1489,7 +1569,13 @@ unsafe fn fill_asio_inputs(p: &RenderParams, ring: &mut Ring, index: i32, ring_h
                 }
             }
             None => {
-                p.ring_dry.fetch_add(1, Ordering::AcqRel);
+                if ring.delivered {
+                    p.ring_dry.fetch_add(1, Ordering::AcqRel);
+                    // Ran out: the next packet re-primes to target (one
+                    // gap) rather than dup-slipping its way back up.
+                    ring.delivered = false;
+                    ring.synced = false;
+                }
                 for m in p.asio_in_maps.iter() {
                     *(m.halves[half] as *mut f32).add(i) = 0.0;
                 }
@@ -1637,12 +1723,41 @@ pub fn run_render(p: RenderParams) {
         };
         // Ring geometry follows the capture session's real channel count.
         let ring_ch = capture.as_ref().map_or(1, |c| (c.channels as usize).max(1));
-        let mut ring = Ring::new(8 * asio_usz, ring_ch);
+        // Fill-level geometry, in frames, keyed to the capture packet cadence
+        // (CAPTURE_PERIOD) rather than multiples of the ASIO buffer: inputs
+        // are popped `asio` at a time, and the engine occasionally delivers
+        // two packets merged (measured: 960-frame packets at a 480 cadence),
+        // so the fill at a pop must survive a 2-cadence gap without dropping
+        // below asio →
+        //   target  = asio + 2 c     (pinned at the first pop; the fill at
+        //                             pop then swings naturally over
+        //                             [asio, asio + 2c] in exclusive, and
+        //                             [target, target + c] in shared, where
+        //                             packets land just ahead of the event)
+        //   lo / hi = asio + 0.25 c / asio + 3 c   (drift-slip thresholds on
+        //                             the slow average, outside both swings)
+        // The old 2× / ½× / 4× ASIO-buffer scaling bottomed out and slipped
+        // continuously once the buffer was smaller than a packet (k=1 @144
+        // vs 480-frame engine packets), and at k=4 held ~2 extra buffers of
+        // latency for nothing.
+        let cadence = match CAPTURE_PERIOD.load(Ordering::Acquire) as usize {
+            0 => session.frames as usize,
+            c => c,
+        };
+        let geom = RingGeom {
+            lo: asio_usz + cadence / 4,
+            target: asio_usz + 2 * cadence,
+            hi: asio_usz + 3 * cadence,
+            cadence,
+        };
+        let ring_target = geom.target;
+        let mut ring = Ring::new(8 * asio_usz.max(cadence), ring_ch);
+        DIAG_PACKET_MAX.store(0, Ordering::Release);
+        DIAG_PACKETS.store(0, Ordering::Release);
+        DIAG_FILL_MIN.store(u32::MAX, Ordering::Release);
+        DIAG_FILL_MAX.store(0, Ordering::Release);
         if capture.is_some() {
-            // Prime with silence: capture packets arrive in ~10 ms bursts
-            // while the render loop pops every period, so the fill level
-            // needs headroom to never bottom out.
-            for _ in 0..2 * asio_usz {
+            for _ in 0..ring_target {
                 ring.push_silence();
             }
         }
@@ -1651,7 +1766,6 @@ pub fn run_render(p: RenderParams) {
         // the ring walked to a boundary). Keep the fill level in a window by
         // slipping at most one frame per round — inaudible, unlike the
         // boundary grind.
-        let ring_hi = 4 * asio_usz;
 
         // Aggregation pipeline primitives outlive device reopens; once the
         // helper exists it is the ONLY thread that calls bufferSwitch, so the
@@ -1732,7 +1846,7 @@ pub fn run_render(p: RenderParams) {
                 // device to every-other-period signaling (2026-07-15). Routed
                 // through the helper so reopens can't race a live callback.
                 if capture.is_some() {
-                    fill_asio_inputs(&p, &mut ring, 0, ring_hi);
+                    fill_asio_inputs(&p, &mut ring, 0, &geom);
                 }
                 fill_done.store(-1, Ordering::Release);
                 fill_request.store(0, Ordering::Release);
@@ -1858,7 +1972,7 @@ pub fn run_render(p: RenderParams) {
                     // Direct path: switch and copy in the same round — the
                     // host's budget is the period, which equals its buffer.
                     if capture.is_some() {
-                        fill_asio_inputs(&p, &mut ring, index, ring_hi);
+                        fill_asio_inputs(&p, &mut ring, index, &geom);
                     }
                     // Host reads inputs and fills outputs during this call.
                     (p.buffer_switch)(index, 1);
@@ -1890,7 +2004,7 @@ pub fn run_render(p: RenderParams) {
                     // boosted helper, and the device drains dry while the host
                     // renders (measured: halved the event cadence).
                     if capture.is_some() {
-                        fill_asio_inputs(&p, &mut ring, index ^ 1, ring_hi);
+                        fill_asio_inputs(&p, &mut ring, index ^ 1, &geom);
                     }
                     kick = index ^ 1;
                 }

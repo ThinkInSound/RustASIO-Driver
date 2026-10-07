@@ -687,10 +687,14 @@ unsafe extern "system" fn drv_get_latencies(
     output: *mut i32,
 ) -> AsioError {
     // Output: a host-written sample waits behind the endpoint buffer (the
-    // REAL one — shared engines buffer more than one period), plus one ASIO
-    // buffer of pipeline when k > 1 (aggregation renders a buffer ahead).
+    // REAL one — shared engines buffer more than one period). At k = 1 that
+    // IS the ASIO buffer: the host fills the endpoint's free period inside
+    // the callback and it plays after the current one — counting the buffer
+    // on top double-reported it (2026-10-07, vs ASIO4ALL). At k > 1 the host
+    // renders one ASIO buffer while the other streams, so add one buffer.
     // Input: a mic sample waits up to one capture packet cadence, then
-    // behind the ring's steady-state fill (primed at 2× the ASIO buffer).
+    // behind the ring's steady-state fill (ASIO buffer + ~1.5 cadences, see
+    // run_render) — reported as buffer + 2 cadences.
     // Best knowledge wins: running stream, then the discovered floor
     // (survives between streams), then the probe value. Everything here is
     // an atomic load at query time — the render loop is untouched.
@@ -709,14 +713,14 @@ unsafe extern "system" fn drv_get_latencies(
         t => t,
     };
     let eng = engine_of(&*this);
-    let out = eng.as_ref().map_or(period + total, |e| {
+    let out = eng.as_ref().map_or(total, |e| {
         let pipeline = if e.buffer_size > period { e.buffer_size } else { 0 };
-        e.buffer_size + total + pipeline
+        total + pipeline
     });
     let cap_period = wasapi::CAPTURE_PERIOD.load(Ordering::Acquire) as i32;
     let in_lat = eng.as_ref().map_or(out, |e| {
         if cap_period > 0 {
-            cap_period + 2 * e.buffer_size
+            e.buffer_size + 2 * cap_period
         } else {
             out // no capture running: mirror output, hosts ignore it
         }
@@ -1105,10 +1109,24 @@ pub(crate) fn panel_status_text() -> String {
     );
     #[cfg(not(feature = "devinfo"))]
     let ident = concat!("RustASIO ", env!("CARGO_PKG_VERSION"), "\n\n").to_string();
+    #[cfg(feature = "devinfo")]
+    let diag = format!(
+        "Ring: cadence {} · pkt≤{} ×{} · fill at pop {}..{}\n",
+        wasapi::CAPTURE_PERIOD.load(Ordering::Acquire),
+        wasapi::DIAG_PACKET_MAX.load(Ordering::Acquire),
+        wasapi::DIAG_PACKETS.load(Ordering::Acquire),
+        match wasapi::DIAG_FILL_MIN.load(Ordering::Acquire) {
+            u32::MAX => 0,
+            v => v,
+        },
+        wasapi::DIAG_FILL_MAX.load(Ordering::Acquire),
+    );
+    #[cfg(not(feature = "devinfo"))]
+    let diag = String::new();
     format!(
         "{ident}Device: {device}\n{mode} · {rate} Hz · {buffer}\n\
          Input: {input}\n\
-         Underruns {underruns} · Late {late} · Slips {drift} · Dry {dry}\n\n\
+         Underruns {underruns} · Late {late} · Slips {drift} · Dry {dry}\n{diag}\n\
          Changes apply live."
     )
 }
