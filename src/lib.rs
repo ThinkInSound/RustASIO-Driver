@@ -513,7 +513,10 @@ fn run_probe() -> Result<(), i32> {
                     INPUT_CHANNELS.store(0, Ordering::Release);
                     0 // user turned inputs off: hosts see an output-only driver
                 } else {
-                    match wasapi::probe_input(info.rate) {
+                    match wasapi::probe_input(
+                        info.rate,
+                        info.resolved_mode == wasapi::MODE_EXCLUSIVE,
+                    ) {
                         Ok(ch) => {
                             INPUT_CHANNELS.store(ch as u32, Ordering::Release);
                             1
@@ -714,6 +717,16 @@ unsafe extern "system" fn drv_get_latencies(
     };
     let eng = engine_of(&*this);
     let out = eng.as_ref().map_or(total, |e| {
+        if active == 0
+            && e.buffer_size > period
+            && MODE_RESOLVED.load(Ordering::Acquire) as u8 == wasapi::MODE_EXCLUSIVE
+        {
+            // Before start(): exclusive with a buffer above the period opens
+            // the device AT the buffer (direct, no pipeline) — report that,
+            // since hosts read this once. run_render sends
+            // kAsioLatenciesChanged if the device refuses and it aggregates.
+            return e.buffer_size;
+        }
         let pipeline = if e.buffer_size > period { e.buffer_size } else { 0 };
         total + pipeline
     });

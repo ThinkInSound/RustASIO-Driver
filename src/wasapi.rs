@@ -1021,14 +1021,92 @@ unsafe fn selected_capture_device() -> Result<*mut c_void, HRESULT> {
     }
 }
 
-unsafe fn open_capture(render_rate: u32) -> Result<CaptureSession, HRESULT> {
+unsafe fn open_capture(render_rate: u32, low_latency: bool) -> Result<CaptureSession, HRESULT> {
     let device = selected_capture_device()?;
-    let result = open_capture_on(device, render_rate);
+    let result = open_capture_on(device, render_rate, low_latency);
     release(device);
     result
 }
 
-unsafe fn open_capture_on(device: *mut c_void, render_rate: u32) -> Result<CaptureSession, HRESULT> {
+/// Exclusive pull-mode capture at the device's minimum period. The shared
+/// engine hands capture over in default-period packets (10 ms) and the ring
+/// must hold two of them — ~20 ms of input latency on top of the ASIO buffer
+/// (measured 2026-10-08, Realtek: 25 ms in at 256 vs ASIO4ALL's 11.9 ms at
+/// 512). At the minimum period (~3 ms) that overhead shrinks to ~6 ms.
+/// Stereo only (make_format is 2ch). None → caller falls back to shared.
+unsafe fn try_low_latency_capture(device: *mut c_void, rate: u32) -> Option<CaptureSession> {
+    let client = activate_client(device).ok()?;
+    let mut chosen: Option<(SampleFmt, WaveFormatEx)> = None;
+    for fmt in [SampleFmt::F32, SampleFmt::I24In32, SampleFmt::I16] {
+        let wfx = make_format(rate, fmt);
+        if com_call!(client, IAudioClient3Vtbl, IsFormatSupported,
+            AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx as *const WaveFormatEx, std::ptr::null_mut()) == 0
+        {
+            chosen = Some((fmt, wfx));
+            break;
+        }
+    }
+    let Some((fmt, wfx)) = chosen else {
+        release(client);
+        return None;
+    };
+    let (mut def_period, mut min_period) = (0i64, 0i64);
+    if com_call!(client, IAudioClient3Vtbl, GetDevicePeriod, &mut def_period, &mut min_period) < 0
+        || min_period <= 0
+    {
+        release(client);
+        return None;
+    }
+    // Packets arrive one period at a time; the render loop drains them on
+    // its own events, so the endpoint buffer needs room for several periods
+    // plus a late render event — 8 periods, at least 20 ms.
+    let mut period = ((min_period as u64 * rate as u64 + 9_999_999) / 10_000_000).max(2) as u32;
+    let to_100ns = |frames: u32| (frames as u64 * 10_000_000 / rate as u64) as i64;
+    let buf_for = |p: u32| to_100ns((8 * p).max(rate / 50));
+    let mut client = client;
+    let mut hr = com_call!(client, IAudioClient3Vtbl, Initialize,
+        AUDCLNT_SHAREMODE_EXCLUSIVE, 0u32, buf_for(period), to_100ns(period),
+        &wfx as *const WaveFormatEx, std::ptr::null());
+    if hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+        // Same dance as render: the client is dead; GetBufferSize names the
+        // aligned frame count. Use it as the period and retry once.
+        let mut aligned = 0u32;
+        let ok = com_call!(client, IAudioClient3Vtbl, GetBufferSize, &mut aligned) >= 0;
+        release(client);
+        if !ok || aligned == 0 {
+            return None;
+        }
+        period = aligned;
+        client = activate_client(device).ok()?;
+        hr = com_call!(client, IAudioClient3Vtbl, Initialize,
+            AUDCLNT_SHAREMODE_EXCLUSIVE, 0u32, buf_for(period), to_100ns(period),
+            &wfx as *const WaveFormatEx, std::ptr::null());
+    }
+    if hr < 0 {
+        release(client);
+        return None;
+    }
+    let mut capture: *mut c_void = std::ptr::null_mut();
+    if com_call!(client, IAudioClient3Vtbl, GetService,
+        &IID_IAUDIO_CAPTURE_CLIENT, &mut capture) < 0
+    {
+        release(client);
+        return None;
+    }
+    if com_call!(client, IAudioClient3Vtbl, Start) < 0 {
+        release(capture);
+        release(client);
+        return None;
+    }
+    CAPTURE_PERIOD.store(period, Ordering::Release);
+    Some(CaptureSession { client, capture, channels: wfx.channels, fmt })
+}
+
+unsafe fn open_capture_on(
+    device: *mut c_void,
+    render_rate: u32,
+    low_latency: bool,
+) -> Result<CaptureSession, HRESULT> {
     let client = activate_client(device)?;
 
     let mut mixfmt: *mut WaveFormatEx = std::ptr::null_mut();
@@ -1039,6 +1117,17 @@ unsafe fn open_capture_on(device: *mut c_void, render_rate: u32) -> Result<Captu
     }
     let mix = *mixfmt;
     CoTaskMemFree(mixfmt as *const c_void);
+
+    // Render runs exclusive → take the mic exclusive too, at its minimum
+    // period. Only for stereo endpoints, where the channel count matches what
+    // getChannels reported from the (shared) probe.
+    if low_latency && mix.channels == 2 {
+        release(client);
+        if let Some(s) = try_low_latency_capture(device, render_rate) {
+            return Ok(s);
+        }
+        return open_capture_on(device, render_rate, false);
+    }
 
     // ~100 ms endpoint buffer: the render loop drains continuously, the
     // slack only absorbs scheduling jitter and adds no steady-state latency.
@@ -1294,12 +1383,15 @@ unsafe fn drain_capture(cap: &CaptureSession, ring: &mut Ring) {
 }
 
 /// Discovery for getChannels(): can the capture device run at the render
-/// rate, and with how many channels?
-pub fn probe_input(render_rate: u32) -> Result<u16, HRESULT> {
+/// rate, and with how many channels? Opens the SAME way start() will
+/// (`low_latency` = render resolved exclusive) so CAPTURE_PERIOD — and with
+/// it getLatencies, which hosts read once before start() — is already the
+/// real cadence (Ableton showed 25 ms in vs 11 ms real, 2026-10-08).
+pub fn probe_input(render_rate: u32, low_latency: bool) -> Result<u16, HRESULT> {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr == 0;
-        let result = open_capture(render_rate).map(|c| c.channels);
+        let result = open_capture(render_rate, low_latency).map(|c| c.channels);
         if owns_com {
             CoUninitialize();
         }
@@ -1683,9 +1775,38 @@ pub fn run_render(p: RenderParams) {
             p.frames
         };
         let want_rate = if p.rate > 0 { Some(p.rate) } else { None };
-        let mut session = match open_mode(p.mode, Some(want0), want_rate) {
-            Ok(s) => s,
-            Err(hr) => return fail(hr, &p, owns_com),
+        // Exclusive with an ASIO buffer bigger than the device minimum: try
+        // running the device period AT the buffer first (ASIO4ALL's model) —
+        // one event and one bufferSwitch per buffer, no helper thread, and
+        // the render thread never preempts the host mid-callback. Measured in
+        // Live 2026-10-07: aggregated 576 read 9% on Live's meter vs ~4% for
+        // ASIO4ALL at 512, because Live's meter is wall time in the callback.
+        // It's also lower latency (endpoint = one buffer, no pipeline). Only
+        // taken when the device lands on exactly that period; otherwise fall
+        // back to aggregation (shared mode always aggregates — its period is
+        // pinned by the engine).
+        let mut direct = false;
+        let mut session = 'open: {
+            if p.mode == MODE_EXCLUSIVE && p.asio_frames > p.frames {
+                if let Ok(s) = open_mode(MODE_EXCLUSIVE, Some(p.asio_frames), want_rate) {
+                    if s.frames == p.asio_frames && s.mode == MODE_EXCLUSIVE {
+                        direct = true;
+                        break 'open s;
+                    }
+                }
+            }
+            match open_mode(p.mode, Some(want0), want_rate) {
+                Ok(s) => {
+                    if s.mode == MODE_EXCLUSIVE && p.asio_frames > s.frames {
+                        // getLatencies promised the direct geometry before
+                        // start; aggregation adds a buffer of pipeline.
+                        (p.asio_message)(K_ASIO_LATENCIES_CHANGED, 0,
+                            std::ptr::null_mut(), std::ptr::null_mut());
+                    }
+                    s
+                }
+                Err(hr) => return fail(hr, &p, owns_com),
+            }
         };
         // The device may legally answer with a different frame count than the
         // geometry negotiated at probe time (device or mode changed in
@@ -1707,8 +1828,9 @@ pub fn run_render(p: RenderParams) {
         // Ring geometry scales with the ASIO buffer: inputs are consumed in
         // asio_frames bursts, so priming and watermarks must too.
         let asio_usz = p.asio_frames.max(64) as usize;
+        let reported_cadence = CAPTURE_PERIOD.load(Ordering::Acquire);
         let capture = if p.with_input {
-            match open_capture(session.rate) {
+            match open_capture(session.rate, session.mode == MODE_EXCLUSIVE) {
                 Ok(c) => {
                     p.input_state.store(1, Ordering::Release);
                     Some(c)
@@ -1721,6 +1843,16 @@ pub fn run_render(p: RenderParams) {
         } else {
             None
         };
+        // The host read getLatencies before start(). If the real capture
+        // cadence differs from what the probe saw (exclusive mic refused at
+        // start, or vice versa), tell it — it uses input latency to align
+        // recordings. Still before IAudioClient::Start, so no deadline.
+        if capture.is_some()
+            && reported_cadence != 0
+            && CAPTURE_PERIOD.load(Ordering::Acquire) != reported_cadence
+        {
+            (p.asio_message)(K_ASIO_LATENCIES_CHANGED, 0, std::ptr::null_mut(), std::ptr::null_mut());
+        }
         // Ring geometry follows the capture session's real channel count.
         let ring_ch = capture.as_ref().map_or(1, |c| (c.channels as usize).max(1));
         // Fill-level geometry, in frames, keyed to the capture packet cadence
@@ -1902,7 +2034,12 @@ pub fn run_render(p: RenderParams) {
                             // Fire host notices only when the floor is NEWLY
                             // discovered — a reopened stream landing on the
                             // cached floor must not re-fire (reset loop).
-                            if dev_frames > p.frames
+                            // A direct open at the buffer size is a choice,
+                            // not an escalation: never record it as the floor
+                            // (it would fire a latency notice / reset on every
+                            // first start).
+                            if !direct
+                                && dev_frames > p.frames
                                 && PERIOD_FLOOR.swap(dev_frames, Ordering::AcqRel) != dev_frames
                             {
                                 // Escalation changed real latency. Hosts that
