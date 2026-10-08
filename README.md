@@ -94,14 +94,28 @@ The top of the panel shows what's actually running — device, mode, sample rate
 
 ## How low does it go?
 
-Round-trip latency measured in Ableton Live 12 at 48 kHz, full duplex (audio in *and* out):
+### Head to head with ASIO4ALL
+
+Same laptop, same built-in Realtek audio, Ableton Live 12 at 48 kHz, full duplex. Latency as shown in Live's Audio preferences:
+
+| Driver | Buffer | Input | Output | Round trip |
+|---|---|---|---|---|
+| **RustASIO** (Exclusive) | 256 | 11.3 ms | 5.3 ms | **16.6 ms** |
+| **RustASIO** (Exclusive) | 512 | 16.7 ms | 10.7 ms | 27.4 ms |
+| ASIO4ALL | 512 | 11.9 ms | 12.6 ms | 24.5 ms |
+
+RustASIO runs stably at **half the buffer size** ASIO4ALL was tested at, for about a third less round-trip delay. At the same buffer size, Live's CPU meter reads the same for both drivers. The meter scales with buffer size, so smaller buffers always read higher, whichever driver you use.
+
+At 512, ASIO4ALL is slightly faster on input: RustASIO keeps a few extra milliseconds of input in reserve so recordings never drop out when Windows is busy.
+
+> **About built-in laptop audio:** a loopback test (play a click, record it back) on our test laptop found its built-in mic and speakers add around 60 ms of their own, in hardware, beyond what any driver reports. That's noise-suppression and speaker-protection processing no driver can switch off. Fine for producing and listening back; for recording yourself through effects in real time, use an audio interface.
+
+### Other interfaces
 
 | Device | Round trip |
 |---|---|
 | PreSonus AudioBox USB iTwo | **13 ms** |
-| Realtek onboard (laptop/desktop built-in) | **20 ms** |
 | Focusrite Scarlett (class-compliant mode) | 48 ms ¹ |
-| *FlexASIO, best-case tuning, for comparison* | *15–20 ms* |
 
 ¹ *Some USB interfaces advertise a faster speed than they can actually sustain. RustASIO checks this when it starts and automatically steps up to the smallest buffer the device really keeps up with, instead of crackling.*
 
