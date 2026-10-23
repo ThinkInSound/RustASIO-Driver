@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Driver smoke test: loads rustasio.dll raw (no registration, no admin, no
 DAW) and walks the COM + ASIO surface the way a host does.
 

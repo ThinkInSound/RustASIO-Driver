@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ThinkInSound
 
 //! Stamps the DLL with its git identity so the control panel can answer

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-3.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Leak soak: hosts call createBuffers/start/stop/disposeBuffers on every
 reset, sample-rate change and device switch. Run that cycle N times on one
 driver instance and watch the process's handle count and private bytes.

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-only
+// SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ThinkInSound
 
 // HRESULT is the Windows type's name; CI runs clippy with -D warnings.

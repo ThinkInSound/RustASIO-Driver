@@ -1,7 +1,7 @@
 RustASIO - third-party notices
 
-RustASIO itself is licensed under the GNU General Public License v3 (see
-LICENSE). The RustASIO driver (rustasio.dll) also contains code from the
+RustASIO itself is licensed under the GNU General Public License, version 3
+or (at your option) any later version (see LICENSE). The RustASIO driver (rustasio.dll) also contains code from the
 components below, each under its own license, reproduced here as those
 licenses require.
 
