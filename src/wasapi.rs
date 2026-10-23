@@ -1056,17 +1056,24 @@ unsafe fn open_exclusive_on(
     let frames = want_period.map_or(min_frames, |w| w.max(min_frames));
     let dur = (frames as u64 * 10_000_000 / rate as u64) as i64;
 
-    let hr = com_call!(
-        client,
-        IAudioClient3Vtbl,
-        Initialize,
-        AUDCLNT_SHAREMODE_EXCLUSIVE,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        dur,
-        dur,
-        &wfx as *const WaveFormatEx,
-        std::ptr::null()
-    );
+    // Test switch: RUSTASIO_FORCE_TIMER=1 in the host's environment skips
+    // the event-driven attempt, so the timer-driven fallback can be
+    // exercised on hardware that never needs it.
+    let hr = if std::env::var_os("RUSTASIO_FORCE_TIMER").is_some() {
+        E_INVALIDARG
+    } else {
+        com_call!(
+            client,
+            IAudioClient3Vtbl,
+            Initialize,
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            dur,
+            dur,
+            &wfx as *const WaveFormatEx,
+            std::ptr::null()
+        )
+    };
 
     if hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
         // The client is dead after this error: read the aligned size, then
@@ -1851,6 +1858,8 @@ pub static ACTIVE_TOTAL: AtomicU32 = AtomicU32::new(0);
 /// periods and timer-driven exclusive at the minimum period queues two, so
 /// "one period" under-reported there (M4 loopback, 2026-10-23).
 pub static PROBE_TOTAL: AtomicU32 = AtomicU32::new(0);
+/// The running stream is exclusive timer-driven (devinfo panel line).
+pub static ACTIVE_TIMER_DRIVEN: AtomicBool = AtomicBool::new(false);
 /// Capture-side device period (frames at the render rate); 0 = no capture.
 /// Input samples wait up to one of these before a packet reaches the ring.
 pub static CAPTURE_PERIOD: AtomicU32 = AtomicU32::new(0);
@@ -2411,6 +2420,7 @@ pub fn run_render(p: RenderParams) {
             first_attempt = false;
             p.init_result.store(1, Ordering::Release);
             ACTIVE_PERIOD.store(dev_frames, Ordering::Release);
+            ACTIVE_TIMER_DRIVEN.store(session.timer_driven, Ordering::Release);
             // Timer-driven keeps two periods queued, but a direct open at the
             // ASIO buffer writes right at the fill floor: measured on the M4
             // (2026-10-23) a sample waits ~one buffer there, ~two periods at

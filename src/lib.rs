@@ -1209,7 +1209,12 @@ pub(crate) fn panel_status_text() -> String {
     let ident = concat!("RustASIO ", env!("CARGO_PKG_VERSION"), "\n\n").to_string();
     #[cfg(feature = "devinfo")]
     let diag = format!(
-        "Ring: cadence {} · pkt≤{} ×{} · fill at pop {}..{}\n",
+        "{}Ring: cadence {} · pkt≤{} ×{} · fill at pop {}..{}\n",
+        if wasapi::ACTIVE_TIMER_DRIVEN.load(Ordering::Acquire) {
+            "Render: exclusive TIMER-driven\n"
+        } else {
+            ""
+        },
         wasapi::CAPTURE_PERIOD.load(Ordering::Acquire),
         wasapi::DIAG_PACKET_MAX.load(Ordering::Acquire),
         wasapi::DIAG_PACKETS.load(Ordering::Acquire),
