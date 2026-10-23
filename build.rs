@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 ThinkInSound
+
 //! Stamps the DLL with its git identity so the control panel can answer
 //! "which build am I actually running?" — the installed Program Files copy
 //! and a dev build in target\release are otherwise indistinguishable.

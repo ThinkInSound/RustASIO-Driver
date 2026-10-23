@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 ThinkInSound
+
 //! Native control panel: output device / mode / buffer pickers that write
 //! %USERPROFILE%\RustASIO.toml. The config watcher sees the edit and fires
 //! kAsioResetRequest, so Apply takes effect in the host within ~1 s — same

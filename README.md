@@ -208,7 +208,11 @@ Core driver is feature-complete and in daily use. Next up: multichannel (>2 ch) 
 
 Built by **[ThinkInSound](https://github.com/ThinkInSound)**.
 
-The ASIO interface is implemented from documented protocol behaviour rather than the Steinberg ASIO SDK headers. *ASIO is a trademark and software of Steinberg Media Technologies GmbH.* RustASIO is currently for personal use; a license review is pending before public release.
+RustASIO is free software, licensed under the **[GNU General Public License v3](LICENSE)**. You can use, study, share and modify it; if you distribute a modified version, you must share its source under the same license. Source: [github.com/ThinkInSound/RustASIO-Driver](https://github.com/ThinkInSound/RustASIO-Driver).
+
+The driver includes code from Microsoft's `windows-sys` crates and the Rust standard library, under MIT / Apache-2.0 — see [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). Both files are also installed alongside the driver.
+
+The ASIO interface is implemented from documented protocol behaviour rather than the Steinberg ASIO SDK headers; the ASIO SDK itself is available under GPLv3. *ASIO is a trademark and software of Steinberg Media Technologies GmbH.*
 
 <div align="center">
 <br>

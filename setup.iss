@@ -32,6 +32,9 @@ SolidCompression=yes
 ; replace or remove it at next reboot instead of failing.
 Source: "target\release\{#DllName}"; DestDir: "{app}"; \
     Flags: ignoreversion restartreplace uninsrestartdelete
+; GPLv3 + the notices of everything compiled into the DLL travel with it.
+Source: "LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Code]
 // regsvr32 via Exec instead of [Run] so a failed registration is reported

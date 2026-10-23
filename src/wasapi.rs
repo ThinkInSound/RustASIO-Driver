@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 ThinkInSound
+
 //! Minimal hand-rolled WASAPI layer: shared (IAudioClient3) and exclusive
 //! (IAudioClient) modes, event-driven, zero intermediate buffering.
 //!

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 ThinkInSound
+
 //! RustASIO — Milestone 1: a registerable x64 ASIO driver shell.
 //!
 //! Goal: appear in Ableton Live's ASIO driver list, survive instantiation
