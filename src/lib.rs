@@ -296,6 +296,8 @@ static SAMPLE_RATE_BITS: AtomicU64 = AtomicU64::new(0x40E7700000000000); // 4800
 static PERIOD_FRAMES: AtomicU32 = AtomicU32::new(128);
 static LAST_HR: AtomicI32 = AtomicI32::new(0);
 static MODE_RESOLVED: AtomicU32 = AtomicU32::new(wasapi::MODE_SHARED as u32);
+// HRESULT of the exclusive attempt the last probe fell back from (0 = none).
+static EXCLUSIVE_REFUSED_HR: AtomicI32 = AtomicI32::new(0);
 // 0 = no input, 1 = mic usable at the render rate, negative = probe HRESULT
 static INPUT_AVAILABLE: AtomicI32 = AtomicI32::new(0);
 // Channel count of the capture endpoint the probe opened (0 = none). Every
@@ -506,11 +508,19 @@ fn run_probe() -> Result<(), i32> {
     ];
     let mut probed = Err(-1);
     let mut used_rate = want_rate;
+    // Why exclusive was refused, if it was — the panel shows it, so a user
+    // who asked for exclusive and got shared learns the reason instead of
+    // guessing (in use / no format / blocked in Sound settings / ...).
+    let mut excl_refused = 0i32;
     for (m, r) in attempts {
         probed = wasapi::probe(m, r);
-        if probed.is_ok() {
-            used_rate = r;
-            break;
+        match probed {
+            Ok(_) => {
+                used_rate = r;
+                break;
+            }
+            Err(hr) if m != wasapi::MODE_SHARED && excl_refused == 0 => excl_refused = hr,
+            Err(_) => {}
         }
     }
     if probed.is_ok() && used_rate.is_none() && want_rate.is_some() {
@@ -523,6 +533,14 @@ fn run_probe() -> Result<(), i32> {
             SAMPLE_RATE_BITS.store((info.rate as f64).to_bits(), Ordering::Release);
             PERIOD_FRAMES.store(info.period_frames, Ordering::Release);
             MODE_RESOLVED.store(info.resolved_mode as u32, Ordering::Release);
+            EXCLUSIVE_REFUSED_HR.store(
+                if info.resolved_mode == wasapi::MODE_EXCLUSIVE {
+                    0
+                } else {
+                    excl_refused
+                },
+                Ordering::Release,
+            );
             CONFIG_MODE_USED.store(mode as u32, Ordering::Release);
             INPUT_AVAILABLE.store(
                 if input_disabled() {
@@ -739,7 +757,10 @@ unsafe extern "system" fn drv_get_latencies(
         probe
     };
     let total = match wasapi::ACTIVE_TOTAL.load(Ordering::Acquire) as i32 {
-        0 => period, // no stream yet: exclusive endpoint == period
+        // No stream yet: what the probe's session actually had (one period
+        // for event-driven exclusive, two for timer-driven, the engine
+        // buffer for shared).
+        0 => (wasapi::PROBE_TOTAL.load(Ordering::Acquire) as i32).max(period),
         t => t,
     };
     let eng = engine_of(&*this);
@@ -1161,8 +1182,20 @@ pub(crate) fn panel_status_text() -> String {
         }
     };
     let mode = match MODE_RESOLVED.load(Ordering::Acquire) as u8 {
-        wasapi::MODE_EXCLUSIVE => "WASAPI exclusive",
-        _ => "WASAPI shared",
+        wasapi::MODE_EXCLUSIVE => "WASAPI exclusive".to_string(),
+        _ => match EXCLUSIVE_REFUSED_HR.load(Ordering::Acquire) {
+            0 => "WASAPI shared".to_string(),
+            hr => {
+                let why = match hr as u32 {
+                    0x8889000A => "device in use".to_string(),
+                    0x88890008 => "no supported format".to_string(),
+                    0x8889000E => "blocked in Windows Sound settings".to_string(),
+                    0x80070057 => "driver refuses event mode".to_string(),
+                    other => format!("HRESULT {other:#010X}"),
+                };
+                format!("WASAPI shared (exclusive refused: {why})")
+            }
+        },
     };
     let device = wasapi::device_name();
     #[cfg(feature = "devinfo")]

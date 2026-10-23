@@ -26,9 +26,54 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, WaitForSingleObject,
-    THREAD_PRIORITY_TIME_CRITICAL,
+    CreateEventW, CreateWaitableTimerExW, GetCurrentThread, SetEvent, SetThreadPriority,
+    SetWaitableTimer, WaitForSingleObject, THREAD_PRIORITY_TIME_CRITICAL,
 };
+
+/// Self-pacing for timer-driven exclusive streams: block until the queued
+/// audio has drained back to the fill floor. High-resolution waitable timer
+/// (0.5 ms, Windows 10 1803+); the plain timer below that.
+struct Pacer(HANDLE);
+
+impl Pacer {
+    fn new() -> Self {
+        unsafe {
+            const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x2;
+            const TIMER_ALL_ACCESS: u32 = 0x1F0003;
+            let mut h = CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if h.is_null() {
+                h = CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), 0, TIMER_ALL_ACCESS);
+            }
+            Pacer(h)
+        }
+    }
+
+    /// Block for `frames` worth of time at `rate`, never longer than `cap_ms`.
+    unsafe fn wait_frames(&self, frames: u32, rate: u32, cap_ms: u32) {
+        let ns100 = (frames as u64 * 10_000_000 / rate.max(1) as u64).max(1);
+        if self.0.is_null() {
+            let us = (ns100 / 10).min(cap_ms as u64 * 1000);
+            std::thread::sleep(std::time::Duration::from_micros(us));
+            return;
+        }
+        let due = -(ns100 as i64);
+        SetWaitableTimer(self.0, &due, 0, None, std::ptr::null(), 0);
+        WaitForSingleObject(self.0, cap_ms);
+    }
+}
+
+impl Drop for Pacer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
 
 /// Monotonic nanoseconds for ASIO timestamps — hosts feed these to their
 /// clock PLL, so they must be real time, not derived from sample counts.
@@ -104,6 +149,7 @@ const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID {
 const E_DRIVER: HRESULT = 0x80004005u32 as i32; // generic failure marker
 const E_POINTER: HRESULT = 0x80004003u32 as i32;
 const E_NOINTERFACE: HRESULT = 0x80004002u32 as i32;
+const E_INVALIDARG: HRESULT = 0x80070057u32 as i32;
 const CLSCTX_ALL: u32 = 0x17;
 const E_RENDER: i32 = 0; // eRender
 const E_CAPTURE: i32 = 1; // eCapture
@@ -535,15 +581,21 @@ unsafe fn release(obj: *mut c_void) {
 struct Session {
     client: *mut c_void,
     render: *mut c_void,
+    /// null when `timer_driven`
     event: HANDLE,
     /// frames per GetBuffer/ReleaseBuffer cycle (== ASIO buffer size)
     frames: u32,
-    /// endpoint buffer total, for shared-mode padding math (== frames in exclusive)
+    /// endpoint buffer total, for padding math (== frames in event-driven
+    /// exclusive; the fill target we keep queued in timer-driven exclusive)
     total_frames: u32,
     channels: u16,
     rate: u32,
     fmt: SampleFmt,
     mode: u8,
+    /// Exclusive without events: the device refused event-driven mode (MOTU
+    /// M-series answer E_INVALIDARG at every period), so the render loop
+    /// paces itself by GetCurrentPadding — which IS valid in this mode.
+    timer_driven: bool,
 }
 
 impl Drop for Session {
@@ -774,25 +826,40 @@ unsafe fn finish_session(
     rate: u32,
     fmt: SampleFmt,
     mode: u8,
+    timer_target: Option<u32>,
 ) -> Result<Session, HRESULT> {
-    let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
-    if event.is_null() {
-        release(client);
-        return Err(E_DRIVER);
-    }
-    let hr = com_call!(client, IAudioClient3Vtbl, SetEventHandle, event);
-    if hr < 0 {
-        CloseHandle(event);
-        release(client);
-        return Err(hr);
-    }
+    let timer_driven = timer_target.is_some();
+    let event = if timer_driven {
+        std::ptr::null_mut()
+    } else {
+        let event = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
+        if event.is_null() {
+            release(client);
+            return Err(E_DRIVER);
+        }
+        let hr = com_call!(client, IAudioClient3Vtbl, SetEventHandle, event);
+        if hr < 0 {
+            CloseHandle(event);
+            release(client);
+            return Err(hr);
+        }
+        event
+    };
     let mut total = 0u32;
     let hr = com_call!(client, IAudioClient3Vtbl, GetBufferSize, &mut total);
     if hr < 0 {
-        CloseHandle(event);
+        if !event.is_null() {
+            CloseHandle(event);
+        }
         release(client);
         return Err(hr);
     }
+    // Timer-driven: the driver's buffer is just capacity (MOTU reports
+    // 65536 frames); what we keep queued is the latency, so that is `total`.
+    let total = match timer_target {
+        Some(t) => t.min(total),
+        None => total,
+    };
     let mut render: *mut c_void = std::ptr::null_mut();
     let hr = com_call!(
         client,
@@ -802,7 +869,9 @@ unsafe fn finish_session(
         &mut render
     );
     if hr < 0 {
-        CloseHandle(event);
+        if !event.is_null() {
+            CloseHandle(event);
+        }
         release(client);
         return Err(hr);
     }
@@ -816,6 +885,7 @@ unsafe fn finish_session(
         rate,
         fmt,
         mode,
+        timer_driven,
     })
 }
 
@@ -897,6 +967,7 @@ unsafe fn open_shared(
         rate,
         SampleFmt::F32,
         MODE_SHARED,
+        None,
     )
 }
 
@@ -1023,13 +1094,49 @@ unsafe fn open_exclusive_on(
             release(client);
             return Err(hr);
         }
-        return finish_session(client, None, wfx.channels, rate, fmt, MODE_EXCLUSIVE);
+        return finish_session(client, None, wfx.channels, rate, fmt, MODE_EXCLUSIVE, None);
+    }
+    if hr == E_INVALIDARG {
+        // Some drivers refuse exclusive EVENT-driven mode outright but take
+        // exclusive timer-driven at any period (MOTU M-series: E_INVALIDARG
+        // at every period from its 3 ms minimum up, measured 2026-10-23).
+        // Reopen without events; the render loop then paces itself by
+        // GetCurrentPadding, keeping two periods queued.
+        release(client);
+        let client = activate_client(device)?;
+        let target = 2 * frames;
+        // Capacity only — the driver may hand back far more (MOTU: 65536).
+        let buf_dur = (target.max(rate / 50) as u64 * 10_000_000 / rate as u64) as i64;
+        let hr = com_call!(
+            client,
+            IAudioClient3Vtbl,
+            Initialize,
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            0u32,
+            buf_dur,
+            dur,
+            &wfx as *const WaveFormatEx,
+            std::ptr::null()
+        );
+        if hr < 0 {
+            release(client);
+            return Err(hr);
+        }
+        return finish_session(
+            client,
+            Some(frames),
+            wfx.channels,
+            rate,
+            fmt,
+            MODE_EXCLUSIVE,
+            Some(target),
+        );
     }
     if hr < 0 {
         release(client);
         return Err(hr);
     }
-    finish_session(client, None, wfx.channels, rate, fmt, MODE_EXCLUSIVE)
+    finish_session(client, None, wfx.channels, rate, fmt, MODE_EXCLUSIVE, None)
 }
 
 // ── capture side ──────────────────────────────────────────────────────────────
@@ -1739,6 +1846,11 @@ pub static ACTIVE_PERIOD: AtomicU32 = AtomicU32::new(0);
 /// Shared: the engine buffer, typically 2×+ the period — the real number a
 /// written sample waits behind.
 pub static ACTIVE_TOTAL: AtomicU32 = AtomicU32::new(0);
+/// Endpoint buffer the PROBE's session had (frames) — what getLatencies
+/// reports before start(), when hosts read it. Shared engines buffer 2+
+/// periods and timer-driven exclusive at the minimum period queues two, so
+/// "one period" under-reported there (M4 loopback, 2026-10-23).
+pub static PROBE_TOTAL: AtomicU32 = AtomicU32::new(0);
 /// Capture-side device period (frames at the render rate); 0 = no capture.
 /// Input samples wait up to one of these before a packet reaches the ring.
 pub static CAPTURE_PERIOD: AtomicU32 = AtomicU32::new(0);
@@ -1761,6 +1873,7 @@ pub fn probe(mode: u8, want_rate: Option<u32>) -> Result<DeviceInfo, HRESULT> {
     PERIOD_FLOOR.store(0, Ordering::Release);
     ACTIVE_PERIOD.store(0, Ordering::Release);
     ACTIVE_TOTAL.store(0, Ordering::Release);
+    PROBE_TOTAL.store(0, Ordering::Release);
     CAPTURE_PERIOD.store(0, Ordering::Release);
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
@@ -1768,10 +1881,13 @@ pub fn probe(mode: u8, want_rate: Option<u32>) -> Result<DeviceInfo, HRESULT> {
         if let Ok(mut n) = DEVICE_NAME.lock() {
             *n = read_selected_render_name().unwrap_or_default();
         }
-        let result = open_mode(mode, None, want_rate).map(|s| DeviceInfo {
-            rate: s.rate,
-            period_frames: s.frames,
-            resolved_mode: s.mode,
+        let result = open_mode(mode, None, want_rate).map(|s| {
+            PROBE_TOTAL.store(s.total_frames, Ordering::Release);
+            DeviceInfo {
+                rate: s.rate,
+                period_frames: s.frames,
+                resolved_mode: s.mode,
+            }
         });
         if owns_com {
             CoUninitialize();
@@ -2229,6 +2345,7 @@ pub fn run_render(p: RenderParams) {
             let k = (p.asio_frames / dev_frames).max(1) as i32;
             let exclusive = session.mode == MODE_EXCLUSIVE;
             let timeout_ms = ((4 * 1000 * dev_frames as u64) / session.rate as u64).max(8) as u32;
+            let pacer = session.timer_driven.then(Pacer::new);
             let ch = session.channels as usize;
             let bytes_per_sample = match session.fmt {
                 SampleFmt::I16 => 2,
@@ -2294,7 +2411,18 @@ pub fn run_render(p: RenderParams) {
             first_attempt = false;
             p.init_result.store(1, Ordering::Release);
             ACTIVE_PERIOD.store(dev_frames, Ordering::Release);
-            ACTIVE_TOTAL.store(session.total_frames, Ordering::Release);
+            // Timer-driven keeps two periods queued, but a direct open at the
+            // ASIO buffer writes right at the fill floor: measured on the M4
+            // (2026-10-23) a sample waits ~one buffer there, ~two periods at
+            // the minimum period. Report what was measured.
+            ACTIVE_TOTAL.store(
+                if direct && session.timer_driven {
+                    dev_frames
+                } else {
+                    session.total_frames
+                },
+                Ordering::Release,
+            );
 
             // Probation: prove the device sustains realtime at this period.
             let probation_ns =
@@ -2307,7 +2435,28 @@ pub fn run_render(p: RenderParams) {
 
             // Real-time loop: no allocation, no logging; anomalies → atomics.
             while p.running.load(Ordering::Acquire) {
-                let wait = WaitForSingleObject(session.event, timeout_ms);
+                let wait = if let Some(pacer) = &pacer {
+                    // Timer-driven: sleep until the queue is down to one
+                    // period, then the padding math below tops it back up.
+                    let mut padding = 0u32;
+                    if com_call!(
+                        session.client,
+                        IAudioClient3Vtbl,
+                        GetCurrentPadding,
+                        &mut padding
+                    ) < 0
+                    {
+                        dead = true;
+                        break;
+                    }
+                    let floor = session.total_frames.saturating_sub(dev_frames);
+                    if padding > floor {
+                        pacer.wait_frames(padding - floor, session.rate, timeout_ms);
+                    }
+                    WAIT_OBJECT_0
+                } else {
+                    WaitForSingleObject(session.event, timeout_ms)
+                };
                 if probation {
                     let elapsed = qpc_nanos().saturating_sub(attempt_t0);
                     if elapsed >= probation_ns {
@@ -2381,7 +2530,7 @@ pub fn run_render(p: RenderParams) {
                 // Exclusive event streams hand over exactly one period per event
                 // (GetCurrentPadding is meaningless there); shared streams may
                 // have room for several.
-                let mut rounds = if exclusive {
+                let mut rounds = if exclusive && !session.timer_driven {
                     1usize
                 } else {
                     let mut padding = 0u32;
@@ -2394,6 +2543,12 @@ pub fn run_render(p: RenderParams) {
                     {
                         dead = true;
                         break; // device invalidated (unplugged / format change)
+                    }
+                    if session.timer_driven && padding == 0 {
+                        // The queue ran dry before we topped it up: the device
+                        // played silence. (Event-driven streams report this
+                        // as a missed event instead.)
+                        p.underruns.fetch_add(1, Ordering::AcqRel);
                     }
                     (session.total_frames.saturating_sub(padding) as usize) / frames
                 };

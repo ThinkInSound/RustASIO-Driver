@@ -115,9 +115,23 @@ At 512, ASIO4ALL is slightly faster on input: RustASIO keeps a few extra millise
 | Device | Round trip |
 |---|---|
 | PreSonus AudioBox USB iTwo | **13 ms** |
+| MOTU M4 | **20 ms** at 144 (measured with a cable, see below) |
 | Focusrite Scarlett (class-compliant mode) | 48 ms ¹ |
 
 ¹ *Some USB interfaces advertise a faster speed than they can actually sustain. RustASIO checks this when it starts and automatically steps up to the smallest buffer the device really keeps up with, instead of crackling.*
+
+### Measured, not just reported
+
+The figures above are what drivers *tell* the DAW. We also measured the truth with a cable from an output into an input (`tests/loopback.py`, works with any ASIO driver), on a MOTU M4:
+
+| Driver | Buffer | Reported | Measured |
+|---|---|---|---|
+| MOTU's own ASIO driver | 128 (fixed) | 10.8 ms | 10.2 ms |
+| **RustASIO** (Exclusive) | 144 | 15.0 ms | **19.9 ms** |
+| **RustASIO** (Exclusive) | 288 | 18.0 ms | 25.5 ms |
+| RustASIO (Shared) | 480 | 40.0 ms | 90.9 ms |
+
+RustASIO's reported figure is honest about everything it controls; the ~7 ms it can't see is the M4's own converter and USB delay, which only the manufacturer's driver knows. The Shared row is why Exclusive is the default: the Windows mixer hides about 50 ms. A manufacturer's driver, where one exists and works well, will still beat a generic one on its own hardware — RustASIO is for everything else.
 
 ---
 
