@@ -2936,17 +2936,17 @@ mod tests {
             r.pop_drop();
         }
         r.push_frames(4, |span, start| {
-            for (i, f) in span.chunks_exact_mut(2).enumerate() {
-                f[0] = (start + i) as f32;
-                f[1] = -((start + i) as f32);
+            for (i, [l, r]) in span.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                *l = (start + i) as f32;
+                *r = -((start + i) as f32);
             }
         });
         assert_eq!(r.len, 4);
         assert_eq!(r.last, vec![3.0, -3.0]);
         let mut seen = Vec::new();
         let got = r.pop_frames(4, |span, off| {
-            for (i, f) in span.chunks_exact(2).enumerate() {
-                seen.push((off + i, f[0], f[1]));
+            for (i, [l, r]) in span.as_chunks::<2>().0.iter().enumerate() {
+                seen.push((off + i, *l, *r));
             }
         });
         assert_eq!(got, 4);
