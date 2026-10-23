@@ -54,8 +54,14 @@ impl Pacer {
     }
 
     /// Block for `frames` worth of time at `rate`, never longer than `cap_ms`.
-    unsafe fn wait_frames(&self, frames: u32, rate: u32, cap_ms: u32) {
-        let ns100 = (frames as u64 * 10_000_000 / rate.max(1) as u64).max(1);
+    /// Block until the QPC-nanosecond deadline (no-op if already past),
+    /// never longer than `cap_ms`.
+    unsafe fn wait_until(&self, deadline_ns: u64, cap_ms: u32) {
+        let now = qpc_nanos();
+        if deadline_ns <= now {
+            return;
+        }
+        let ns100 = ((deadline_ns - now) / 100).max(1);
         if self.0.is_null() {
             let us = (ns100 / 10).min(cap_ms as u64 * 1000);
             std::thread::sleep(std::time::Duration::from_micros(us));
@@ -596,6 +602,10 @@ struct Session {
     /// M-series answer E_INVALIDARG at every period), so the render loop
     /// paces itself by GetCurrentPadding — which IS valid in this mode.
     timer_driven: bool,
+    /// The endpoint's real buffer (frames) — what GetBuffer can actually
+    /// accept. Timer-driven streams keep `total_frames` queued but may top up
+    /// past it by a fraction of a period, never past this.
+    capacity: u32,
 }
 
 impl Drop for Session {
@@ -856,6 +866,7 @@ unsafe fn finish_session(
     }
     // Timer-driven: the driver's buffer is just capacity (MOTU reports
     // 65536 frames); what we keep queued is the latency, so that is `total`.
+    let capacity = total;
     let total = match timer_target {
         Some(t) => t.min(total),
         None => total,
@@ -886,6 +897,7 @@ unsafe fn finish_session(
         fmt,
         mode,
         timer_driven,
+        capacity,
     })
 }
 
@@ -1592,6 +1604,61 @@ impl Ring {
     fn pop_drop(&mut self) {
         let _ = self.pop_start();
     }
+    /// Append `n` frames in bulk, evicting the oldest on overflow. `fill`
+    /// writes each contiguous span (interleaved, `span.len() / ch` frames)
+    /// and is told which of the `n` frames the span starts at — at most two
+    /// calls (the ring may wrap). Only the newest `cap_frames` survive when
+    /// `n` exceeds capacity.
+    fn push_frames(&mut self, n: usize, mut fill: impl FnMut(&mut [f32], usize)) {
+        let cap = self.cap_frames;
+        if n == 0 || cap == 0 {
+            return;
+        }
+        let skip = n.saturating_sub(cap);
+        let n = n - skip;
+        let overflow = (self.len + n).saturating_sub(cap);
+        if overflow > 0 {
+            self.head = (self.head + overflow) % cap;
+            self.len -= overflow;
+        }
+        let ch = self.ch;
+        let tail = (self.head + self.len) % cap;
+        let first = n.min(cap - tail);
+        if let Some(span) = self.data.get_mut(tail * ch..(tail + first) * ch) {
+            fill(span, skip);
+        }
+        if first < n {
+            if let Some(span) = self.data.get_mut(..(n - first) * ch) {
+                fill(span, skip + first);
+            }
+        }
+        self.len += n;
+        let newest = (self.head + self.len - 1) % cap;
+        if let Some(frame) = self.data.get(newest * ch..newest * ch + ch) {
+            self.last.copy_from_slice(frame);
+        }
+    }
+    /// Pop up to `n` frames in bulk; `take` sees each contiguous span and the
+    /// index of its first frame among the popped ones. Returns frames popped.
+    fn pop_frames(&mut self, n: usize, mut take: impl FnMut(&[f32], usize)) -> usize {
+        let k = n.min(self.len);
+        if k == 0 {
+            return 0;
+        }
+        let (cap, ch) = (self.cap_frames, self.ch);
+        let first = k.min(cap - self.head);
+        if let Some(span) = self.data.get(self.head * ch..(self.head + first) * ch) {
+            take(span, 0);
+        }
+        if first < k {
+            if let Some(span) = self.data.get(..(k - first) * ch) {
+                take(span, first);
+            }
+        }
+        self.head = (self.head + k) % cap;
+        self.len -= k;
+        k
+    }
     /// Set the fill level to `target` in one move: shed the oldest frames,
     /// or extend the FRONT with silence (only ever called when everything in
     /// front of the newest packet is silence or stale anyway). One
@@ -1618,6 +1685,65 @@ struct RingGeom {
     target: usize,
     hi: usize,
     cadence: usize,
+}
+
+/// Convert packet frames [start, start + span.len()/rch) from the device
+/// layout (`ch` channels, `fmt`) into an interleaved f32 ring span of `rch`
+/// channels. Channels the ring has but the packet lacks are zeroed.
+unsafe fn convert_capture(
+    span: &mut [f32],
+    data: *const u8,
+    start: usize,
+    ch: usize,
+    rch: usize,
+    fmt: SampleFmt,
+) {
+    if ch == 0 || rch == 0 {
+        span.fill(0.0);
+        return;
+    }
+    let frames = span.len() / rch;
+    const I24: f32 = 1.0 / 8_388_607.0;
+    const I16: f32 = 1.0 / 32_767.0;
+    if ch == rch {
+        let off = start * ch;
+        let len = frames * ch;
+        match fmt {
+            SampleFmt::F32 => span.copy_from_slice(std::slice::from_raw_parts(
+                (data as *const f32).add(off),
+                len,
+            )),
+            SampleFmt::I24In32 => {
+                let src = std::slice::from_raw_parts((data as *const i32).add(off), len);
+                for (d, s) in span.iter_mut().zip(src) {
+                    *d = (*s >> 8) as f32 * I24;
+                }
+            }
+            SampleFmt::I16 => {
+                let src = std::slice::from_raw_parts((data as *const i16).add(off), len);
+                for (d, s) in span.iter_mut().zip(src) {
+                    *d = *s as f32 * I16;
+                }
+            }
+        }
+        return;
+    }
+    // Channel counts differ (rare): per frame, still one format match.
+    let keep = ch.min(rch);
+    for (i, frame) in span.chunks_exact_mut(rch).enumerate() {
+        let base = (start + i) * ch;
+        for (c, d) in frame.iter_mut().enumerate() {
+            *d = if c >= keep {
+                0.0
+            } else {
+                match fmt {
+                    SampleFmt::F32 => *(data as *const f32).add(base + c),
+                    SampleFmt::I24In32 => (*(data as *const i32).add(base + c) >> 8) as f32 * I24,
+                    SampleFmt::I16 => *(data as *const i16).add(base + c) as f32 * I16,
+                }
+            };
+        }
+    }
 }
 
 /// Move every pending capture packet into the ring, converting to f32.
@@ -1662,34 +1788,23 @@ unsafe fn drain_capture(cap: &CaptureSession, ring: &mut Ring) {
             break;
         }
         const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
-        let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT != 0;
-        let keep = ch.min(ring.ch);
+        let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 || data.is_null();
         ring.delivered = true;
         DIAG_PACKET_MAX.fetch_max(frames, Ordering::AcqRel);
         DIAG_PACKETS.fetch_add(1, Ordering::AcqRel);
-        for i in 0..frames as usize {
-            let s = ring.claim_tail();
-            for c in 0..keep {
-                let v = if silent {
-                    0.0
-                } else {
-                    match cap.fmt {
-                        SampleFmt::F32 => *(data as *const f32).add(i * ch + c),
-                        SampleFmt::I24In32 => {
-                            (*(data as *const i32).add(i * ch + c) >> 8) as f32 / 8_388_607.0
-                        }
-                        SampleFmt::I16 => *(data as *const i16).add(i * ch + c) as f32 / 32_767.0,
-                    }
-                };
-                ring.data[s + c] = v;
+        // Bulk conversion: the format is matched once per packet and each
+        // contiguous ring span is converted in one tight loop (the per-sample
+        // match + per-frame modulo cost ~2% of a core at 144, 2026-10-23).
+        let n = frames as usize;
+        let rch = ring.ch;
+        let fmt = cap.fmt;
+        ring.push_frames(n, |span, start| {
+            if silent {
+                span.fill(0.0);
+            } else {
+                convert_capture(span, data, start, ch, rch, fmt);
             }
-            for c in keep..ring.ch {
-                ring.data[s + c] = 0.0;
-            }
-            for c in 0..ring.ch {
-                ring.last[c] = ring.data[s + c];
-            }
-        }
+        });
         com_call!(cap.capture, IAudioCaptureClientVtbl, ReleaseBuffer, frames);
     }
 }
@@ -1998,30 +2113,39 @@ unsafe fn fill_asio_inputs(p: &RenderParams, ring: &mut Ring, index: i32, geom: 
             p.ring_drops.fetch_add(1, Ordering::AcqRel);
         }
     }
-    let half = index as usize;
-    for i in 0..p.asio_frames as usize {
-        match ring.pop_start() {
-            Some(s) => {
-                for m in p.asio_in_maps.iter() {
-                    let v = if m.dev_ch < ring.ch {
-                        ring.data[s + m.dev_ch]
-                    } else {
-                        0.0
-                    };
-                    *(m.halves[half] as *mut f32).add(i) = v;
-                }
+    // Bulk pop: each map's channel is de-interleaved from at most two
+    // contiguous ring spans straight into the host's buffer.
+    let half = index as usize & 1;
+    let n = p.asio_frames as usize;
+    let rch = ring.ch.max(1);
+    let maps = &p.asio_in_maps;
+    let got = ring.pop_frames(n, |span, off| {
+        for m in maps.iter() {
+            let dst = m.halves[half] as *mut f32;
+            if dst.is_null() {
+                continue;
             }
-            None => {
-                if ring.delivered {
-                    p.ring_dry.fetch_add(1, Ordering::AcqRel);
-                    // Ran out: the next packet re-primes to target (one
-                    // gap) rather than dup-slipping its way back up.
-                    ring.delivered = false;
-                    ring.synced = false;
+            if m.dev_ch < rch {
+                for (i, frame) in span.chunks_exact(rch).enumerate() {
+                    *dst.add(off + i) = frame[m.dev_ch];
                 }
-                for m in p.asio_in_maps.iter() {
-                    *(m.halves[half] as *mut f32).add(i) = 0.0;
-                }
+            } else {
+                std::ptr::write_bytes(dst.add(off), 0, span.len() / rch);
+            }
+        }
+    });
+    if got < n {
+        if ring.delivered {
+            p.ring_dry.fetch_add(1, Ordering::AcqRel);
+            // Ran out: the next packet re-primes to target (one gap) rather
+            // than dup-slipping its way back up.
+            ring.delivered = false;
+            ring.synced = false;
+        }
+        for m in maps.iter() {
+            let dst = m.halves[half] as *mut f32;
+            if !dst.is_null() {
+                std::ptr::write_bytes(dst.add(got), 0, n - got);
             }
         }
     }
@@ -2442,27 +2566,20 @@ pub fn run_render(p: RenderParams) {
             let mut attempt_frames = 0u64;
             let mut escalate = false;
             let mut dead = false;
+            // Timer-driven beat: one device period, in QPC nanoseconds.
+            let period_ns = (dev_frames as u64 * 1_000_000_000 / session.rate.max(1) as u64) as i64;
+            let mut next_due = qpc_nanos();
 
             // Real-time loop: no allocation, no logging; anomalies → atomics.
             while p.running.load(Ordering::Acquire) {
                 let wait = if let Some(pacer) = &pacer {
-                    // Timer-driven: sleep until the queue is down to one
-                    // period, then the padding math below tops it back up.
-                    let mut padding = 0u32;
-                    if com_call!(
-                        session.client,
-                        IAudioClient3Vtbl,
-                        GetCurrentPadding,
-                        &mut padding
-                    ) < 0
-                    {
-                        dead = true;
-                        break;
-                    }
-                    let floor = session.total_frames.saturating_sub(dev_frames);
-                    if padding > floor {
-                        pacer.wait_frames(padding - floor, session.rate, timeout_ms);
-                    }
+                    // Timer-driven: wake on a steady beat (see the phase
+                    // lock below), not when the queue happens to drop low —
+                    // USB drivers drain it in 1 ms steps, which put the
+                    // host's callbacks on a ragged 1 ms grid (1.6–4.1 ms at
+                    // a 3 ms buffer on the M4, read by Live's meter as
+                    // double CPU, 2026-10-23).
+                    pacer.wait_until(next_due, timeout_ms);
                     WAIT_OBJECT_0
                 } else {
                     WaitForSingleObject(session.event, timeout_ms)
@@ -2560,7 +2677,45 @@ pub fn run_render(p: RenderParams) {
                         // as a missed event instead.)
                         p.underruns.fetch_add(1, Ordering::AcqRel);
                     }
-                    (session.total_frames.saturating_sub(padding) as usize) / frames
+                    if session.timer_driven {
+                        // One period per beat, always — the queue may sit a
+                        // USB step (1 ms) above target for a moment; skipping
+                        // the beat for that put the callbacks back on a
+                        // ragged grid. Phase lock: on a perfect beat exactly
+                        // one period has drained, so the queue reads
+                        // total − period; nudge the beat by 1/16 of the error
+                        // per beat — a slow PLL that rides over the 1 ms USB
+                        // steps but tracks the device clock.
+                        let now = qpc_nanos() as i64;
+                        let total = session.total_frames as i64;
+                        let pad = padding as i64;
+                        let f = frames as i64;
+                        let err_frames = pad - (total - dev_frames as i64);
+                        let adj = (err_frames * period_ns / dev_frames.max(1) as i64 / 16)
+                            .clamp(-period_ns / 4, period_ns / 4);
+                        let room = (session.capacity as i64 - pad).max(0) / f.max(1);
+                        let want = if pad + f > total + f / 2 {
+                            0 // device well behind the beat: let it drain
+                        } else if pad < total - 2 * f {
+                            2 // we fell behind (preempted): catch up once
+                        } else {
+                            1
+                        };
+                        let n = want.min(room);
+                        let mut due = next_due as i64;
+                        if n == 0 {
+                            due = now + period_ns / 4; // re-check soon, no callback
+                        } else {
+                            due += period_ns + adj;
+                            if due < now - 2 * period_ns {
+                                due = now + period_ns; // stalled: re-anchor
+                            }
+                        }
+                        next_due = due.max(0) as u64;
+                        n as usize
+                    } else {
+                        (session.total_frames.saturating_sub(padding) as usize) / frames
+                    }
                 };
 
                 while rounds > 0 {
@@ -2768,6 +2923,50 @@ mod tests {
         r.pop_drop();
         let s = r.pop_start().unwrap();
         assert_eq!((r.data[s], r.data[s + 1]), (7.0, 8.0));
+    }
+
+    #[test]
+    fn bulk_push_pop_wraps_and_keeps_order() {
+        let mut r = Ring::new(5, 2);
+        // Offset the head so the bulk push wraps.
+        for _ in 0..3 {
+            r.push_silence();
+        }
+        for _ in 0..3 {
+            r.pop_drop();
+        }
+        r.push_frames(4, |span, start| {
+            for (i, f) in span.chunks_exact_mut(2).enumerate() {
+                f[0] = (start + i) as f32;
+                f[1] = -((start + i) as f32);
+            }
+        });
+        assert_eq!(r.len, 4);
+        assert_eq!(r.last, vec![3.0, -3.0]);
+        let mut seen = Vec::new();
+        let got = r.pop_frames(4, |span, off| {
+            for (i, f) in span.chunks_exact(2).enumerate() {
+                seen.push((off + i, f[0], f[1]));
+            }
+        });
+        assert_eq!(got, 4);
+        let want: Vec<_> = (0..4).map(|i| (i, i as f32, -(i as f32))).collect();
+        assert_eq!(seen, want);
+    }
+
+    #[test]
+    fn bulk_push_overflow_keeps_newest() {
+        let mut r = Ring::new(3, 1);
+        r.push_frames(5, |span, start| {
+            for (i, v) in span.iter_mut().enumerate() {
+                *v = (start + i) as f32;
+            }
+        });
+        assert_eq!(r.len, 3);
+        let mut seen = Vec::new();
+        r.pop_frames(3, |span, _| seen.extend_from_slice(span));
+        assert_eq!(seen, vec![2.0, 3.0, 4.0]);
+        assert_eq!(r.pop_frames(1, |_, _| {}), 0);
     }
 
     #[test]
