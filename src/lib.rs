@@ -1229,8 +1229,7 @@ pub(crate) fn panel_status_text() -> String {
     format!(
         "{ident}Device: {device}\n{mode} · {rate} Hz · {buffer}\n\
          Input: {input}\n\
-         Underruns {underruns} · Late {late} · Slips {drift} · Dry {dry}\n{diag}\n\
-         Changes apply live."
+         Underruns {underruns} · Late {late} · Slips {drift} · Dry {dry}\n{diag}"
     )
 }
 
