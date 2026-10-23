@@ -16,14 +16,14 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     IsDialogMessageW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage,
-    CBS_DROPDOWNLIST, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, IDC_ARROW, MSG, SW_SHOW,
-    WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, TranslateMessage, CBS_DROPDOWNLIST,
+    CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, IDC_ARROW, MSG, SW_SHOW, WM_CLOSE, WM_COMMAND,
+    WM_DESTROY, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use crate::wide;
@@ -113,10 +113,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         WM_TIMER => {
             // Live status: device info lands ~1 s after an Apply once the
             // host reopens the driver; counters tick while streaming.
-            let status = STATE
-                .lock()
-                .ok()
-                .and_then(|s| s.as_ref().map(|s| s.status));
+            let status = STATE.lock().ok().and_then(|s| s.as_ref().map(|s| s.status));
             if let Some(h) = status {
                 let text = crate::panel_status_text();
                 SetWindowTextW(h as HWND, wide(&text).as_ptr());
@@ -154,9 +151,18 @@ pub fn show(
         // DPI aware, and this thread would inherit that — on a 150%/200%
         // display the panel came out tiny. Opting this thread (only) out
         // lets Windows scale the whole window; GDISCALED keeps text crisp.
-        windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(
-            windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED,
-        );
+        // Resolved at run time: SetThreadDpiAwarenessContext only exists on
+        // Windows 10 1607+, and a missing static import would stop the whole
+        // DLL from loading ("driver not present" in every host) on older
+        // builds. GDISCALED (1809+) simply returns 0 where unsupported.
+        let user32 = GetModuleHandleW(wide("user32.dll").as_ptr());
+        if !user32.is_null() {
+            if let Some(f) = GetProcAddress(user32, c"SetThreadDpiAwarenessContext".as_ptr() as _) {
+                type SetCtx = unsafe extern "system" fn(isize) -> isize;
+                let set_ctx: SetCtx = std::mem::transmute(f);
+                set_ctx(-5); // DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED
+            }
+        }
         let hinst = GetModuleHandleW(std::ptr::null());
         let class_name = wide("RustASIOPanel");
         let wc = WNDCLASSW {
@@ -299,7 +305,11 @@ pub fn show(
 
         add(input, "(Windows default)");
         add(input, "(disabled)");
-        let mut in_sel = if current_input.eq_ignore_ascii_case("none") { 1 } else { 0 };
+        let mut in_sel = if current_input.eq_ignore_ascii_case("none") {
+            1
+        } else {
+            0
+        };
         let mut in_score = 0u8;
         for (i, n) in input_names.iter().enumerate() {
             add(input, n);
@@ -321,18 +331,21 @@ pub fn show(
             crate::wasapi::MODE_SHARED => 2,
             _ => 0,
         };
-        SendMessageW(
-            mode,
-            CB_SETCURSEL,
-            opened_mode_idx,
-            0,
-        );
+        SendMessageW(mode, CB_SETCURSEL, opened_mode_idx, 0);
 
-        let rate = f64::from_bits(crate::SAMPLE_RATE_BITS.load(std::sync::atomic::Ordering::Acquire));
+        let rate =
+            f64::from_bits(crate::SAMPLE_RATE_BITS.load(std::sync::atomic::Ordering::Acquire));
         let mut buf_sel = 0usize;
         for (i, k) in [1i32, 2, 4].iter().enumerate() {
             let frames = period * k;
-            add(buffer, &format!("{} samples ({:.1} ms)", frames, frames as f64 / rate * 1000.0));
+            add(
+                buffer,
+                &format!(
+                    "{} samples ({:.1} ms)",
+                    frames,
+                    frames as f64 / rate * 1000.0
+                ),
+            );
             if frames == current_buffer {
                 buf_sel = i;
             }
@@ -349,7 +362,7 @@ pub fn show(
                 names,
                 input_names,
                 period,
-                opened_mode_idx: opened_mode_idx as usize,
+                opened_mode_idx,
             });
         }
 

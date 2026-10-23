@@ -184,7 +184,8 @@ type Unused = unsafe extern "system" fn(*mut c_void) -> HRESULT;
 
 #[repr(C)]
 struct IUnknownPrefix {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
@@ -258,11 +259,8 @@ struct IPropertyStoreVtbl {
     iunk: IUnknownPrefix,
     GetCount: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
     GetAt: unsafe extern "system" fn(*mut c_void, u32, *mut PropertyKey) -> HRESULT,
-    GetValue: unsafe extern "system" fn(
-        *mut c_void,
-        *const PropertyKey,
-        *mut PropVariant,
-    ) -> HRESULT,
+    GetValue:
+        unsafe extern "system" fn(*mut c_void, *const PropertyKey, *mut PropVariant) -> HRESULT,
     // SetValue/Commit unused
 }
 
@@ -281,8 +279,7 @@ struct IMMNotificationClientVtbl {
     OnDeviceStateChanged: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HRESULT,
     OnDeviceAdded: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
     OnDeviceRemoved: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
-    OnDefaultDeviceChanged:
-        unsafe extern "system" fn(*mut c_void, i32, i32, *const u16) -> HRESULT,
+    OnDefaultDeviceChanged: unsafe extern "system" fn(*mut c_void, i32, i32, *const u16) -> HRESULT,
     OnPropertyValueChanged:
         unsafe extern "system" fn(*mut c_void, *const u16, PropertyKey) -> HRESULT,
 }
@@ -378,7 +375,12 @@ unsafe extern "system" fn notify_on_default_device_changed(
         if ptr != 0 {
             let msg: unsafe extern "system" fn(i32, i32, *mut c_void, *mut f64) -> i32 =
                 std::mem::transmute(ptr);
-            msg(K_ASIO_RESET_REQUEST, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            msg(
+                K_ASIO_RESET_REQUEST,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
         }
     }
     0
@@ -414,9 +416,12 @@ pub fn ensure_default_device_notifications() {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr == 0;
         if let Ok(enumerator) = make_enumerator() {
-            let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl,
+            let hr = com_call!(
+                enumerator,
+                IMMDeviceEnumeratorVtbl,
                 RegisterEndpointNotificationCallback,
-                &NOTIFY_OBJ.0 as *const ComObj as *mut c_void);
+                &NOTIFY_OBJ.0 as *const ComObj as *mut c_void
+            );
             if hr >= 0 {
                 // Windows now holds a pointer into this DLL's code. A host
                 // that unloads us (CoFreeUnusedLibraries, or FreeLibrary
@@ -572,8 +577,14 @@ unsafe fn make_enumerator() -> Result<*mut c_void, HRESULT> {
 unsafe fn default_render_device() -> Result<*mut c_void, HRESULT> {
     let enumerator = make_enumerator()?;
     let mut device: *mut c_void = std::ptr::null_mut();
-    let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, GetDefaultAudioEndpoint,
-        E_RENDER, E_CONSOLE, &mut device);
+    let hr = com_call!(
+        enumerator,
+        IMMDeviceEnumeratorVtbl,
+        GetDefaultAudioEndpoint,
+        E_RENDER,
+        E_CONSOLE,
+        &mut device
+    );
     release(enumerator);
     if hr < 0 {
         Err(hr)
@@ -663,17 +674,20 @@ unsafe fn best_match_index(coll: *mut c_void, count: u32, filter: &str) -> Optio
 /// contains the configured filter, or the Windows default when the filter is
 /// empty or matches nothing (the panel shows what actually bound).
 unsafe fn selected_render_device() -> Result<*mut c_void, HRESULT> {
-    let filter = DEVICE_FILTER
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let filter = DEVICE_FILTER.lock().map(|s| s.clone()).unwrap_or_default();
     if filter.is_empty() {
         return default_render_device();
     }
     let enumerator = make_enumerator()?;
     let mut coll: *mut c_void = std::ptr::null_mut();
-    let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
-        E_RENDER, DEVICE_STATE_ACTIVE, &mut coll);
+    let hr = com_call!(
+        enumerator,
+        IMMDeviceEnumeratorVtbl,
+        EnumAudioEndpoints,
+        E_RENDER,
+        DEVICE_STATE_ACTIVE,
+        &mut coll
+    );
     release(enumerator);
     if hr < 0 {
         return default_render_device();
@@ -699,8 +713,14 @@ unsafe fn endpoint_names(flow: i32) -> Vec<String> {
     let mut names = Vec::new();
     if let Ok(enumerator) = make_enumerator() {
         let mut coll: *mut c_void = std::ptr::null_mut();
-        let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
-            flow, DEVICE_STATE_ACTIVE, &mut coll);
+        let hr = com_call!(
+            enumerator,
+            IMMDeviceEnumeratorVtbl,
+            EnumAudioEndpoints,
+            flow,
+            DEVICE_STATE_ACTIVE,
+            &mut coll
+        );
         release(enumerator);
         if hr >= 0 {
             let mut count = 0u32;
@@ -729,8 +749,15 @@ pub fn render_device_names() -> Vec<String> {
 
 unsafe fn activate_client(device: *mut c_void) -> Result<*mut c_void, HRESULT> {
     let mut client: *mut c_void = std::ptr::null_mut();
-    let hr = com_call!(device, IMMDeviceVtbl, Activate,
-        &IID_IAUDIO_CLIENT3, CLSCTX_ALL, std::ptr::null_mut(), &mut client);
+    let hr = com_call!(
+        device,
+        IMMDeviceVtbl,
+        Activate,
+        &IID_IAUDIO_CLIENT3,
+        CLSCTX_ALL,
+        std::ptr::null_mut(),
+        &mut client
+    );
     if hr < 0 {
         Err(hr)
     } else {
@@ -767,8 +794,13 @@ unsafe fn finish_session(
         return Err(hr);
     }
     let mut render: *mut c_void = std::ptr::null_mut();
-    let hr = com_call!(client, IAudioClient3Vtbl, GetService,
-        &IID_IAUDIO_RENDER_CLIENT, &mut render);
+    let hr = com_call!(
+        client,
+        IAudioClient3Vtbl,
+        GetService,
+        &IID_IAUDIO_RENDER_CLIENT,
+        &mut render
+    );
     if hr < 0 {
         CloseHandle(event);
         release(client);
@@ -822,8 +854,16 @@ unsafe fn open_shared(
     }
 
     let (mut def, mut fund, mut min, mut max) = (0u32, 0u32, 0u32, 0u32);
-    let hr = com_call!(client, IAudioClient3Vtbl, GetSharedModeEnginePeriod,
-        fmt as *const WaveFormatEx, &mut def, &mut fund, &mut min, &mut max);
+    let hr = com_call!(
+        client,
+        IAudioClient3Vtbl,
+        GetSharedModeEnginePeriod,
+        fmt as *const WaveFormatEx,
+        &mut def,
+        &mut fund,
+        &mut min,
+        &mut max
+    );
     if hr < 0 {
         CoTaskMemFree(fmt as *const c_void);
         release(client);
@@ -834,9 +874,15 @@ unsafe fn open_shared(
         _ => min,
     };
 
-    let hr = com_call!(client, IAudioClient3Vtbl, InitializeSharedAudioStream,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, fmt as *const WaveFormatEx,
-        std::ptr::null());
+    let hr = com_call!(
+        client,
+        IAudioClient3Vtbl,
+        InitializeSharedAudioStream,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        period,
+        fmt as *const WaveFormatEx,
+        std::ptr::null()
+    );
     let channels = f.channels;
     let rate = f.samples_per_sec;
     CoTaskMemFree(fmt as *const c_void);
@@ -844,7 +890,14 @@ unsafe fn open_shared(
         release(client);
         return Err(hr);
     }
-    finish_session(client, Some(period), channels, rate, SampleFmt::F32, MODE_SHARED)
+    finish_session(
+        client,
+        Some(period),
+        channels,
+        rate,
+        SampleFmt::F32,
+        MODE_SHARED,
+    )
 }
 
 /// Exclusive mode at the device minimum period, event-driven. Handles the
@@ -878,14 +931,26 @@ unsafe fn open_exclusive_on(
     // as-is (rate switching); without one the mix rate is the safe answer.
     let rate = want_rate.unwrap_or((*mixfmt).samples_per_sec);
     CoTaskMemFree(mixfmt as *const c_void);
+    if rate == 0 {
+        // A broken endpoint reporting a 0 Hz mix format would otherwise
+        // divide by zero below — and a panic in the render thread aborts
+        // the host.
+        release(client);
+        return Err(E_DRIVER);
+    }
 
     // First device format the endpoint accepts wins, best quality first.
     let mut chosen: Option<(SampleFmt, WaveFormatEx)> = None;
     for fmt in [SampleFmt::F32, SampleFmt::I24In32, SampleFmt::I16] {
         let wfx = make_format(rate, fmt);
-        let hr = com_call!(client, IAudioClient3Vtbl, IsFormatSupported,
-            AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx as *const WaveFormatEx,
-            std::ptr::null_mut());
+        let hr = com_call!(
+            client,
+            IAudioClient3Vtbl,
+            IsFormatSupported,
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            &wfx as *const WaveFormatEx,
+            std::ptr::null_mut()
+        );
         if hr == 0 {
             chosen = Some((fmt, wfx));
             break;
@@ -897,8 +962,13 @@ unsafe fn open_exclusive_on(
     };
 
     let (mut def_period, mut min_period) = (0i64, 0i64);
-    let hr = com_call!(client, IAudioClient3Vtbl, GetDevicePeriod,
-        &mut def_period, &mut min_period);
+    let hr = com_call!(
+        client,
+        IAudioClient3Vtbl,
+        GetDevicePeriod,
+        &mut def_period,
+        &mut min_period
+    );
     if hr < 0 {
         release(client);
         return Err(hr);
@@ -909,13 +979,23 @@ unsafe fn open_exclusive_on(
     // can't keep up with their advertised minimum) — never smaller than min.
     // 100 ns units → duration recomputed from whole frames so period and
     // buffer agree exactly.
-    let min_frames = ((min_period as u64 * rate as u64 + 9_999_999) / 10_000_000).max(2) as u32;
+    let min_frames = (min_period as u64 * rate as u64)
+        .div_ceil(10_000_000)
+        .max(2) as u32;
     let frames = want_period.map_or(min_frames, |w| w.max(min_frames));
     let dur = (frames as u64 * 10_000_000 / rate as u64) as i64;
 
-    let hr = com_call!(client, IAudioClient3Vtbl, Initialize,
-        AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        dur, dur, &wfx as *const WaveFormatEx, std::ptr::null());
+    let hr = com_call!(
+        client,
+        IAudioClient3Vtbl,
+        Initialize,
+        AUDCLNT_SHAREMODE_EXCLUSIVE,
+        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+        dur,
+        dur,
+        &wfx as *const WaveFormatEx,
+        std::ptr::null()
+    );
 
     if hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
         // The client is dead after this error: read the aligned size, then
@@ -928,9 +1008,17 @@ unsafe fn open_exclusive_on(
         }
         let dur = (aligned as u64 * 10_000_000 / rate as u64) as i64;
         let client = activate_client(device)?;
-        let hr = com_call!(client, IAudioClient3Vtbl, Initialize,
-            AUDCLNT_SHAREMODE_EXCLUSIVE, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            dur, dur, &wfx as *const WaveFormatEx, std::ptr::null());
+        let hr = com_call!(
+            client,
+            IAudioClient3Vtbl,
+            Initialize,
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+            dur,
+            dur,
+            &wfx as *const WaveFormatEx,
+            std::ptr::null()
+        );
         if hr < 0 {
             release(client);
             return Err(hr);
@@ -994,8 +1082,14 @@ unsafe fn selected_capture_device() -> Result<*mut c_void, HRESULT> {
     if !filter.is_empty() {
         if let Ok(enumerator) = make_enumerator() {
             let mut coll: *mut c_void = std::ptr::null_mut();
-            let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, EnumAudioEndpoints,
-                E_CAPTURE, DEVICE_STATE_ACTIVE, &mut coll);
+            let hr = com_call!(
+                enumerator,
+                IMMDeviceEnumeratorVtbl,
+                EnumAudioEndpoints,
+                E_CAPTURE,
+                DEVICE_STATE_ACTIVE,
+                &mut coll
+            );
             release(enumerator);
             if hr >= 0 {
                 let mut count = 0u32;
@@ -1014,8 +1108,14 @@ unsafe fn selected_capture_device() -> Result<*mut c_void, HRESULT> {
     // No filter or no match: default capture endpoint.
     let enumerator = make_enumerator()?;
     let mut device: *mut c_void = std::ptr::null_mut();
-    let hr = com_call!(enumerator, IMMDeviceEnumeratorVtbl, GetDefaultAudioEndpoint,
-        E_CAPTURE, E_CONSOLE, &mut device);
+    let hr = com_call!(
+        enumerator,
+        IMMDeviceEnumeratorVtbl,
+        GetDefaultAudioEndpoint,
+        E_CAPTURE,
+        E_CONSOLE,
+        &mut device
+    );
     release(enumerator);
     if hr < 0 {
         Err(hr)
@@ -1038,12 +1138,21 @@ unsafe fn open_capture(render_rate: u32, low_latency: bool) -> Result<CaptureSes
 /// 512). At the minimum period (~3 ms) that overhead shrinks to ~6 ms.
 /// Stereo only (make_format is 2ch). None → caller falls back to shared.
 unsafe fn try_low_latency_capture(device: *mut c_void, rate: u32) -> Option<CaptureSession> {
+    if rate == 0 {
+        return None; // the period math below divides by it
+    }
     let client = activate_client(device).ok()?;
     let mut chosen: Option<(SampleFmt, WaveFormatEx)> = None;
     for fmt in [SampleFmt::F32, SampleFmt::I24In32, SampleFmt::I16] {
         let wfx = make_format(rate, fmt);
-        if com_call!(client, IAudioClient3Vtbl, IsFormatSupported,
-            AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx as *const WaveFormatEx, std::ptr::null_mut()) == 0
+        if com_call!(
+            client,
+            IAudioClient3Vtbl,
+            IsFormatSupported,
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            &wfx as *const WaveFormatEx,
+            std::ptr::null_mut()
+        ) == 0
         {
             chosen = Some((fmt, wfx));
             break;
@@ -1054,7 +1163,13 @@ unsafe fn try_low_latency_capture(device: *mut c_void, rate: u32) -> Option<Capt
         return None;
     };
     let (mut def_period, mut min_period) = (0i64, 0i64);
-    if com_call!(client, IAudioClient3Vtbl, GetDevicePeriod, &mut def_period, &mut min_period) < 0
+    if com_call!(
+        client,
+        IAudioClient3Vtbl,
+        GetDevicePeriod,
+        &mut def_period,
+        &mut min_period
+    ) < 0
         || min_period <= 0
     {
         release(client);
@@ -1063,13 +1178,23 @@ unsafe fn try_low_latency_capture(device: *mut c_void, rate: u32) -> Option<Capt
     // Packets arrive one period at a time; the render loop drains them on
     // its own events, so the endpoint buffer needs room for several periods
     // plus a late render event — 8 periods, at least 20 ms.
-    let mut period = ((min_period as u64 * rate as u64 + 9_999_999) / 10_000_000).max(2) as u32;
+    let mut period = (min_period as u64 * rate as u64)
+        .div_ceil(10_000_000)
+        .max(2) as u32;
     let to_100ns = |frames: u32| (frames as u64 * 10_000_000 / rate as u64) as i64;
     let buf_for = |p: u32| to_100ns((8 * p).max(rate / 50));
     let mut client = client;
-    let mut hr = com_call!(client, IAudioClient3Vtbl, Initialize,
-        AUDCLNT_SHAREMODE_EXCLUSIVE, 0u32, buf_for(period), to_100ns(period),
-        &wfx as *const WaveFormatEx, std::ptr::null());
+    let mut hr = com_call!(
+        client,
+        IAudioClient3Vtbl,
+        Initialize,
+        AUDCLNT_SHAREMODE_EXCLUSIVE,
+        0u32,
+        buf_for(period),
+        to_100ns(period),
+        &wfx as *const WaveFormatEx,
+        std::ptr::null()
+    );
     if hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
         // Same dance as render: the client is dead; GetBufferSize names the
         // aligned frame count. Use it as the period and retry once.
@@ -1081,17 +1206,30 @@ unsafe fn try_low_latency_capture(device: *mut c_void, rate: u32) -> Option<Capt
         }
         period = aligned;
         client = activate_client(device).ok()?;
-        hr = com_call!(client, IAudioClient3Vtbl, Initialize,
-            AUDCLNT_SHAREMODE_EXCLUSIVE, 0u32, buf_for(period), to_100ns(period),
-            &wfx as *const WaveFormatEx, std::ptr::null());
+        hr = com_call!(
+            client,
+            IAudioClient3Vtbl,
+            Initialize,
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            0u32,
+            buf_for(period),
+            to_100ns(period),
+            &wfx as *const WaveFormatEx,
+            std::ptr::null()
+        );
     }
     if hr < 0 {
         release(client);
         return None;
     }
     let mut capture: *mut c_void = std::ptr::null_mut();
-    if com_call!(client, IAudioClient3Vtbl, GetService,
-        &IID_IAUDIO_CAPTURE_CLIENT, &mut capture) < 0
+    if com_call!(
+        client,
+        IAudioClient3Vtbl,
+        GetService,
+        &IID_IAUDIO_CAPTURE_CLIENT,
+        &mut capture
+    ) < 0
     {
         release(client);
         return None;
@@ -1102,7 +1240,12 @@ unsafe fn try_low_latency_capture(device: *mut c_void, rate: u32) -> Option<Capt
         return None;
     }
     CAPTURE_PERIOD.store(period, Ordering::Release);
-    Some(CaptureSession { client, capture, channels: wfx.channels, fmt })
+    Some(CaptureSession {
+        client,
+        capture,
+        channels: wfx.channels,
+        fmt,
+    })
 }
 
 unsafe fn open_capture_on(
@@ -1146,9 +1289,17 @@ unsafe fn open_capture_on(
             release(client);
             return Err(E_DRIVER);
         }
-        let hr = com_call!(client, IAudioClient3Vtbl, Initialize,
-            AUDCLNT_SHAREMODE_SHARED, 0u32, CAP_BUF_100NS, 0i64,
-            &mix as *const WaveFormatEx, std::ptr::null());
+        let hr = com_call!(
+            client,
+            IAudioClient3Vtbl,
+            Initialize,
+            AUDCLNT_SHAREMODE_SHARED,
+            0u32,
+            CAP_BUF_100NS,
+            0i64,
+            &mix as *const WaveFormatEx,
+            std::ptr::null()
+        );
         if hr < 0 {
             release(client);
             return Err(hr);
@@ -1159,9 +1310,14 @@ unsafe fn open_capture_on(
         let mut chosen: Option<(SampleFmt, WaveFormatEx)> = None;
         for fmt in [SampleFmt::F32, SampleFmt::I24In32, SampleFmt::I16] {
             let wfx = make_format(render_rate, fmt);
-            let hr = com_call!(client, IAudioClient3Vtbl, IsFormatSupported,
-                AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx as *const WaveFormatEx,
-                std::ptr::null_mut());
+            let hr = com_call!(
+                client,
+                IAudioClient3Vtbl,
+                IsFormatSupported,
+                AUDCLNT_SHAREMODE_EXCLUSIVE,
+                &wfx as *const WaveFormatEx,
+                std::ptr::null_mut()
+            );
             if hr == 0 {
                 chosen = Some((fmt, wfx));
                 break;
@@ -1171,9 +1327,17 @@ unsafe fn open_capture_on(
             release(client);
             return Err(E_DRIVER);
         };
-        let hr = com_call!(client, IAudioClient3Vtbl, Initialize,
-            AUDCLNT_SHAREMODE_EXCLUSIVE, 0u32, CAP_BUF_100NS, 0i64,
-            &wfx as *const WaveFormatEx, std::ptr::null());
+        let hr = com_call!(
+            client,
+            IAudioClient3Vtbl,
+            Initialize,
+            AUDCLNT_SHAREMODE_EXCLUSIVE,
+            0u32,
+            CAP_BUF_100NS,
+            0i64,
+            &wfx as *const WaveFormatEx,
+            std::ptr::null()
+        );
         if hr < 0 {
             release(client);
             return Err(hr);
@@ -1182,8 +1346,13 @@ unsafe fn open_capture_on(
     };
 
     let mut capture: *mut c_void = std::ptr::null_mut();
-    let hr = com_call!(client, IAudioClient3Vtbl, GetService,
-        &IID_IAUDIO_CAPTURE_CLIENT, &mut capture);
+    let hr = com_call!(
+        client,
+        IAudioClient3Vtbl,
+        GetService,
+        &IID_IAUDIO_CAPTURE_CLIENT,
+        &mut capture
+    );
     if hr < 0 {
         release(client);
         return Err(hr);
@@ -1198,7 +1367,13 @@ unsafe fn open_capture_on(
     // wait is real input latency; publish it for getLatencies (query cost
     // only, nothing touches the render loop).
     let (mut def_period, mut min_period) = (0i64, 0i64);
-    if com_call!(client, IAudioClient3Vtbl, GetDevicePeriod, &mut def_period, &mut min_period) >= 0
+    if com_call!(
+        client,
+        IAudioClient3Vtbl,
+        GetDevicePeriod,
+        &mut def_period,
+        &mut min_period
+    ) >= 0
         && def_period > 0
     {
         CAPTURE_PERIOD.store(
@@ -1206,7 +1381,12 @@ unsafe fn open_capture_on(
             Ordering::Release,
         );
     }
-    Ok(CaptureSession { client, capture, channels, fmt })
+    Ok(CaptureSession {
+        client,
+        capture,
+        channels,
+        fmt,
+    })
 }
 
 /// Fixed-size stereo FIFO between capture packets and ASIO buffers.
@@ -1218,6 +1398,10 @@ pub struct InputMap {
     pub dev_ch: usize,
     pub halves: [*const f32; 2],
 }
+// The halves point into Engine.storage, which the render thread co-owns
+// through an Arc, so handing the map to that thread is sound.
+unsafe impl Send for InputMap {}
+unsafe impl Sync for InputMap {}
 
 /// Fixed-size N-channel frame FIFO between capture packets and ASIO buffers.
 /// Single-threaded (render loop only) — no locks, no allocation after new().
@@ -1332,15 +1516,28 @@ unsafe fn drain_capture(cap: &CaptureSession, ring: &mut Ring) {
     // an infinite spin on the render thread (seen as 200% CPU on battery).
     for _ in 0..64 {
         let mut packet = 0u32;
-        if com_call!(cap.capture, IAudioCaptureClientVtbl, GetNextPacketSize, &mut packet) < 0
+        if com_call!(
+            cap.capture,
+            IAudioCaptureClientVtbl,
+            GetNextPacketSize,
+            &mut packet
+        ) < 0
             || packet == 0
         {
             break;
         }
         let (mut data, mut frames, mut flags) = (std::ptr::null_mut::<u8>(), 0u32, 0u32);
         let (mut dev_pos, mut qpc_pos) = (0u64, 0u64);
-        if com_call!(cap.capture, IAudioCaptureClientVtbl, GetBuffer,
-            &mut data, &mut frames, &mut flags, &mut dev_pos, &mut qpc_pos) < 0
+        if com_call!(
+            cap.capture,
+            IAudioCaptureClientVtbl,
+            GetBuffer,
+            &mut data,
+            &mut frames,
+            &mut flags,
+            &mut dev_pos,
+            &mut qpc_pos
+        ) < 0
         {
             break;
         }
@@ -1367,9 +1564,7 @@ unsafe fn drain_capture(cap: &CaptureSession, ring: &mut Ring) {
                         SampleFmt::I24In32 => {
                             (*(data as *const i32).add(i * ch + c) >> 8) as f32 / 8_388_607.0
                         }
-                        SampleFmt::I16 => {
-                            *(data as *const i16).add(i * ch + c) as f32 / 32_767.0
-                        }
+                        SampleFmt::I16 => *(data as *const i16).add(i * ch + c) as f32 / 32_767.0,
                     }
                 };
                 ring.data[s + c] = v;
@@ -1411,8 +1606,9 @@ unsafe fn open_mode(
     match mode {
         MODE_EXCLUSIVE => open_exclusive(want_period, want_rate),
         MODE_SHARED => open_shared(want_period, want_rate),
-        _ => open_exclusive(want_period, want_rate)
-            .or_else(|_| open_shared(want_period, want_rate)),
+        _ => {
+            open_exclusive(want_period, want_rate).or_else(|_| open_shared(want_period, want_rate))
+        }
     }
 }
 
@@ -1431,9 +1627,14 @@ pub fn rate_supported(rate: u32) -> bool {
             let mut ok = false;
             for fmt in [SampleFmt::F32, SampleFmt::I24In32, SampleFmt::I16] {
                 let wfx = make_format(rate, fmt);
-                if com_call!(client, IAudioClient3Vtbl, IsFormatSupported,
-                    AUDCLNT_SHAREMODE_EXCLUSIVE, &wfx as *const WaveFormatEx,
-                    std::ptr::null_mut()) == 0
+                if com_call!(
+                    client,
+                    IAudioClient3Vtbl,
+                    IsFormatSupported,
+                    AUDCLNT_SHAREMODE_EXCLUSIVE,
+                    &wfx as *const WaveFormatEx,
+                    std::ptr::null_mut()
+                ) == 0
                 {
                     ok = true;
                     break;
@@ -1483,12 +1684,30 @@ pub fn device_name() -> String {
 
 unsafe fn device_friendly_name(device: *mut c_void) -> Option<String> {
     let mut store: *mut c_void = std::ptr::null_mut();
-    let hr = com_call!(device, IMMDeviceVtbl, OpenPropertyStore, 0 /* STGM_READ */, &mut store);
+    let hr = com_call!(
+        device,
+        IMMDeviceVtbl,
+        OpenPropertyStore,
+        0, /* STGM_READ */
+        &mut store
+    );
     if hr < 0 {
         return None;
     }
-    let mut pv = PropVariant { vt: 0, r1: 0, r2: 0, r3: 0, data: [0; 2] };
-    let hr = com_call!(store, IPropertyStoreVtbl, GetValue, &PKEY_DEVICE_FRIENDLY_NAME, &mut pv);
+    let mut pv = PropVariant {
+        vt: 0,
+        r1: 0,
+        r2: 0,
+        r3: 0,
+        data: [0; 2],
+    };
+    let hr = com_call!(
+        store,
+        IPropertyStoreVtbl,
+        GetValue,
+        &PKEY_DEVICE_FRIENDLY_NAME,
+        &mut pv
+    );
     let name = if hr >= 0 && pv.vt == VT_LPWSTR && pv.data[0] != 0 {
         let pwsz = pv.data[0] as *const u16;
         let mut len = 0usize;
@@ -1659,7 +1878,11 @@ unsafe fn fill_asio_inputs(p: &RenderParams, ring: &mut Ring, index: i32, geom: 
         match ring.pop_start() {
             Some(s) => {
                 for m in p.asio_in_maps.iter() {
-                    let v = if m.dev_ch < ring.ch { ring.data[s + m.dev_ch] } else { 0.0 };
+                    let v = if m.dev_ch < ring.ch {
+                        ring.data[s + m.dev_ch]
+                    } else {
+                        0.0
+                    };
                     *(m.halves[half] as *mut f32).add(i) = v;
                 }
             }
@@ -1679,7 +1902,24 @@ unsafe fn fill_asio_inputs(p: &RenderParams, ring: &mut Ring, index: i32, geom: 
     }
 }
 
-fn enable_pro_audio_scheduling() {
+type AvRevert = unsafe extern "system" fn(HANDLE) -> i32;
+
+/// MMCSS registration of the current thread; reverted on drop so a thread
+/// that exits (engine stop, escalation reopen) hands its slot back instead of
+/// leaving it to the kernel's thread-exit cleanup.
+struct MmcssGuard(HANDLE, Option<AvRevert>);
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(revert) = self.1 {
+            if !self.0.is_null() {
+                unsafe { revert(self.0) };
+            }
+        }
+    }
+}
+
+fn enable_pro_audio_scheduling() -> MmcssGuard {
     unsafe {
         // MMCSS lives in avrt.dll; load dynamically and fall back quietly.
         let avrt = LoadLibraryW(crate::wide("avrt.dll").as_ptr());
@@ -1688,12 +1928,17 @@ fn enable_pro_audio_scheduling() {
                 type AvSet = unsafe extern "system" fn(*const u16, *mut u32) -> HANDLE;
                 let av_set: AvSet = std::mem::transmute(f);
                 let mut task_index = 0u32;
-                if !av_set(crate::wide("Pro Audio").as_ptr(), &mut task_index).is_null() {
-                    return;
+                let h = av_set(crate::wide("Pro Audio").as_ptr(), &mut task_index);
+                if !h.is_null() {
+                    let revert =
+                        GetProcAddress(avrt, c"AvRevertMmThreadCharacteristics".as_ptr() as _)
+                            .map(|f| std::mem::transmute::<_, AvRevert>(f));
+                    return MmcssGuard(h, revert);
                 }
             }
         }
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+        MmcssGuard(std::ptr::null_mut(), None)
     }
 }
 
@@ -1762,7 +2007,8 @@ pub fn run_render(p: RenderParams) {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
         let owns_com = hr >= 0;
         let fail = |hr: HRESULT, p: &RenderParams, owns_com: bool| {
-            p.init_result.store(if hr < 0 { hr } else { E_DRIVER }, Ordering::Release);
+            p.init_result
+                .store(if hr < 0 { hr } else { E_DRIVER }, Ordering::Release);
             p.thread_alive.store(false, Ordering::Release);
             if owns_com {
                 CoUninitialize();
@@ -1772,11 +2018,12 @@ pub fn run_render(p: RenderParams) {
         // Start at the learned floor when one exists and still fits the ASIO
         // buffer geometry; otherwise at the probe period.
         let floor = PERIOD_FLOOR.load(Ordering::Acquire);
-        let want0 = if floor > p.frames && floor <= p.asio_frames && p.asio_frames % floor == 0 {
-            floor
-        } else {
-            p.frames
-        };
+        let want0 =
+            if floor > p.frames && floor <= p.asio_frames && p.asio_frames.is_multiple_of(floor) {
+                floor
+            } else {
+                p.frames
+            };
         let want_rate = if p.rate > 0 { Some(p.rate) } else { None };
         // Exclusive with an ASIO buffer bigger than the device minimum: try
         // running the device period AT the buffer first (ASIO4ALL's model) —
@@ -1788,23 +2035,46 @@ pub fn run_render(p: RenderParams) {
         // taken when the device lands on exactly that period; otherwise fall
         // back to aggregation (shared mode always aggregates — its period is
         // pinned by the engine).
+        // Hosts reopen the stream on every reset, and right after an
+        // exclusive stream is released the endpoint can still answer
+        // AUDCLNT_E_DEVICE_IN_USE for a few ms while the audio service
+        // finishes tearing it down (seen 1 in 60 rapid cycles, 2026-10-23).
+        // Retry that one error, briefly; anything else fails straight away.
+        let open_retrying = |mode: u8, period: Option<u32>| -> Result<Session, HRESULT> {
+            const AUDCLNT_E_DEVICE_IN_USE: HRESULT = 0x8889000Au32 as i32;
+            let mut last = Err(E_DRIVER);
+            for attempt in 0..8 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                last = open_mode(mode, period, want_rate);
+                if !matches!(last, Err(AUDCLNT_E_DEVICE_IN_USE)) {
+                    break;
+                }
+            }
+            last
+        };
         let mut direct = false;
         let mut session = 'open: {
             if p.mode == MODE_EXCLUSIVE && p.asio_frames > p.frames {
-                if let Ok(s) = open_mode(MODE_EXCLUSIVE, Some(p.asio_frames), want_rate) {
+                if let Ok(s) = open_retrying(MODE_EXCLUSIVE, Some(p.asio_frames)) {
                     if s.frames == p.asio_frames && s.mode == MODE_EXCLUSIVE {
                         direct = true;
                         break 'open s;
                     }
                 }
             }
-            match open_mode(p.mode, Some(want0), want_rate) {
+            match open_retrying(p.mode, Some(want0)) {
                 Ok(s) => {
                     if s.mode == MODE_EXCLUSIVE && p.asio_frames > s.frames {
                         // getLatencies promised the direct geometry before
                         // start; aggregation adds a buffer of pipeline.
-                        (p.asio_message)(K_ASIO_LATENCIES_CHANGED, 0,
-                            std::ptr::null_mut(), std::ptr::null_mut());
+                        (p.asio_message)(
+                            K_ASIO_LATENCIES_CHANGED,
+                            0,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        );
                     }
                     s
                 }
@@ -1818,13 +2088,13 @@ pub fn run_render(p: RenderParams) {
         if session.rate == 0
             || session.frames == 0
             || session.frames > p.asio_frames
-            || p.asio_frames % session.frames != 0
+            || !p.asio_frames.is_multiple_of(session.frames)
         {
             drop(session);
             return fail(E_DRIVER, &p, owns_com);
         }
 
-        enable_pro_audio_scheduling();
+        let _mmcss = enable_pro_audio_scheduling();
 
         // Capture is best-effort: failure downgrades to silent inputs and is
         // reported via input_state, never blocks the output path.
@@ -1854,7 +2124,12 @@ pub fn run_render(p: RenderParams) {
             && reported_cadence != 0
             && CAPTURE_PERIOD.load(Ordering::Acquire) != reported_cadence
         {
-            (p.asio_message)(K_ASIO_LATENCIES_CHANGED, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            (p.asio_message)(
+                K_ASIO_LATENCIES_CHANGED,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
         }
         // Ring geometry follows the capture session's real channel count.
         let ring_ch = capture.as_ref().map_or(1, |c| (c.channels as usize).max(1));
@@ -1925,7 +2200,7 @@ pub fn run_render(p: RenderParams) {
             let switch = p.buffer_switch;
             let keepalive = p.storage_keepalive.clone();
             std::thread::spawn(move || {
-                enable_pro_audio_scheduling();
+                let _mmcss = enable_pro_audio_scheduling();
                 loop {
                     WaitForSingleObject(event.0, 250);
                     if !running.load(Ordering::Acquire) {
@@ -1967,12 +2242,26 @@ pub fn run_render(p: RenderParams) {
 
             // Pre-fill with silence so playback never starts on garbage.
             let mut data: *mut u8 = std::ptr::null_mut();
-            if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
-                session.total_frames, &mut data) >= 0
+            if com_call!(
+                session.render,
+                IAudioRenderClientVtbl,
+                GetBuffer,
+                session.total_frames,
+                &mut data
+            ) >= 0
             {
-                std::ptr::write_bytes(data, 0, session.total_frames as usize * ch * bytes_per_sample);
-                com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer,
-                    session.total_frames, 0);
+                std::ptr::write_bytes(
+                    data,
+                    0,
+                    session.total_frames as usize * ch * bytes_per_sample,
+                );
+                com_call!(
+                    session.render,
+                    IAudioRenderClientVtbl,
+                    ReleaseBuffer,
+                    session.total_frames,
+                    0
+                );
             }
 
             if k > 1 {
@@ -2008,8 +2297,8 @@ pub fn run_render(p: RenderParams) {
             ACTIVE_TOTAL.store(session.total_frames, Ordering::Release);
 
             // Probation: prove the device sustains realtime at this period.
-            let probation_ns = (4_000_000_000u64 * p.asio_frames as u64 / session.rate as u64)
-                .max(120_000_000);
+            let probation_ns =
+                (4_000_000_000u64 * p.asio_frames as u64 / session.rate as u64).max(120_000_000);
             let mut probation = true;
             let attempt_t0 = qpc_nanos();
             let mut attempt_frames = 0u64;
@@ -2027,7 +2316,10 @@ pub fn run_render(p: RenderParams) {
                         let expected = session.rate as u64 * elapsed / 1_000_000_000;
                         let next = dev_frames * 2;
                         if attempt_frames * 100 < expected * 85 {
-                            if exclusive && next <= p.asio_frames && p.asio_frames % next == 0 {
+                            if exclusive
+                                && next <= p.asio_frames
+                                && p.asio_frames.is_multiple_of(next)
+                            {
                                 escalate = true;
                                 break;
                             }
@@ -2076,7 +2368,8 @@ pub fn run_render(p: RenderParams) {
                         // endpoint is gone. Never spin on a dead device (the
                         // host sees frozen callbacks as a hang).
                         let mut sz = 0u32;
-                        if com_call!(session.client, IAudioClient3Vtbl, GetBufferSize, &mut sz) < 0 {
+                        if com_call!(session.client, IAudioClient3Vtbl, GetBufferSize, &mut sz) < 0
+                        {
                             dead = true;
                             break;
                         }
@@ -2085,106 +2378,133 @@ pub fn run_render(p: RenderParams) {
                     break; // wait failed outright — event handle died
                 }
 
-            // Exclusive event streams hand over exactly one period per event
-            // (GetCurrentPadding is meaningless there); shared streams may
-            // have room for several.
-            let mut rounds = if exclusive {
-                1usize
-            } else {
-                let mut padding = 0u32;
-                if com_call!(session.client, IAudioClient3Vtbl, GetCurrentPadding, &mut padding) < 0 {
-                    dead = true;
-                    break; // device invalidated (unplugged / format change)
-                }
-                (session.total_frames.saturating_sub(padding) as usize) / frames
-            };
-
-            while rounds > 0 {
-                if !p.running.load(Ordering::Acquire) {
-                    break;
-                }
-                // Drain every period so device packets never back up, even
-                // though the host only sees them once per ASIO buffer.
-                if let Some(cap) = &capture {
-                    drain_capture(cap, &mut ring);
-                }
-                if k == 1 {
-                    // Direct path: switch and copy in the same round — the
-                    // host's budget is the period, which equals its buffer.
-                    if capture.is_some() {
-                        fill_asio_inputs(&p, &mut ring, index, &geom);
+                // Exclusive event streams hand over exactly one period per event
+                // (GetCurrentPadding is meaningless there); shared streams may
+                // have room for several.
+                let mut rounds = if exclusive {
+                    1usize
+                } else {
+                    let mut padding = 0u32;
+                    if com_call!(
+                        session.client,
+                        IAudioClient3Vtbl,
+                        GetCurrentPadding,
+                        &mut padding
+                    ) < 0
+                    {
+                        dead = true;
+                        break; // device invalidated (unplugged / format change)
                     }
-                    // Host reads inputs and fills outputs during this call.
-                    (p.buffer_switch)(index, 1);
-                } else if sub == 0 {
-                    if fill_done.load(Ordering::Acquire) != index {
-                        // Host hasn't finished this half: play one period of
-                        // silence instead of a torn buffer, retry next event.
-                        let mut data: *mut u8 = std::ptr::null_mut();
-                        if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
-                            dev_frames, &mut data) < 0
-                        {
-                            dead = true;
-                            break;
+                    (session.total_frames.saturating_sub(padding) as usize) / frames
+                };
+
+                while rounds > 0 {
+                    if !p.running.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // Drain every period so device packets never back up, even
+                    // though the host only sees them once per ASIO buffer.
+                    if let Some(cap) = &capture {
+                        drain_capture(cap, &mut ring);
+                    }
+                    if k == 1 {
+                        // Direct path: switch and copy in the same round — the
+                        // host's budget is the period, which equals its buffer.
+                        if capture.is_some() {
+                            fill_asio_inputs(&p, &mut ring, index, &geom);
                         }
-                        std::ptr::write_bytes(data, 0, frames * ch * bytes_per_sample);
-                        com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer,
-                            dev_frames, 0);
-                        p.late_switches.fetch_add(1, Ordering::AcqRel);
-                        p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
-                        p.sample_qpc.store(qpc_nanos(), Ordering::Release);
-                        attempt_frames += frames as u64;
-                        rounds -= 1;
-                        continue;
+                        // Host reads inputs and fills outputs during this call.
+                        (p.buffer_switch)(index, 1);
+                    } else if sub == 0 {
+                        if fill_done.load(Ordering::Acquire) != index {
+                            // Host hasn't finished this half: play one period of
+                            // silence instead of a torn buffer, retry next event.
+                            let mut data: *mut u8 = std::ptr::null_mut();
+                            if com_call!(
+                                session.render,
+                                IAudioRenderClientVtbl,
+                                GetBuffer,
+                                dev_frames,
+                                &mut data
+                            ) < 0
+                            {
+                                dead = true;
+                                break;
+                            }
+                            std::ptr::write_bytes(data, 0, frames * ch * bytes_per_sample);
+                            com_call!(
+                                session.render,
+                                IAudioRenderClientVtbl,
+                                ReleaseBuffer,
+                                dev_frames,
+                                0
+                            );
+                            p.late_switches.fetch_add(1, Ordering::AcqRel);
+                            p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
+                            p.sample_qpc.store(qpc_nanos(), Ordering::Release);
+                            attempt_frames += frames as u64;
+                            rounds -= 1;
+                            continue;
+                        }
+                        // This half is ready to stream; hand the other one to the
+                        // host — it has the whole ASIO buffer duration to render.
+                        // The wake-up is deferred until this round's slice is in
+                        // the endpoint: SetEvent immediately hands the core to the
+                        // boosted helper, and the device drains dry while the host
+                        // renders (measured: halved the event cadence).
+                        if capture.is_some() {
+                            fill_asio_inputs(&p, &mut ring, index ^ 1, &geom);
+                        }
+                        kick = index ^ 1;
                     }
-                    // This half is ready to stream; hand the other one to the
-                    // host — it has the whole ASIO buffer duration to render.
-                    // The wake-up is deferred until this round's slice is in
-                    // the endpoint: SetEvent immediately hands the core to the
-                    // boosted helper, and the device drains dry while the host
-                    // renders (measured: halved the event cadence).
-                    if capture.is_some() {
-                        fill_asio_inputs(&p, &mut ring, index ^ 1, &geom);
-                    }
-                    kick = index ^ 1;
-                }
 
-                let mut data: *mut u8 = std::ptr::null_mut();
-                if com_call!(session.render, IAudioRenderClientVtbl, GetBuffer,
-                    dev_frames, &mut data) < 0
-                {
-                    dead = true;
+                    let mut data: *mut u8 = std::ptr::null_mut();
+                    if com_call!(
+                        session.render,
+                        IAudioRenderClientVtbl,
+                        GetBuffer,
+                        dev_frames,
+                        &mut data
+                    ) < 0
+                    {
+                        dead = true;
+                        break;
+                    }
+                    let off = sub as usize * frames;
+                    write_frames(
+                        data,
+                        p.asio_bufs[index as usize].add(off),
+                        p.asio_bufs[2 + index as usize].add(off),
+                        frames,
+                        ch,
+                        session.fmt,
+                    );
+                    com_call!(
+                        session.render,
+                        IAudioRenderClientVtbl,
+                        ReleaseBuffer,
+                        dev_frames,
+                        0
+                    );
+
+                    if kick >= 0 {
+                        fill_request.store(kick, Ordering::Release);
+                        SetEvent(fill_event.0);
+                        kick = -1;
+                    }
+                    p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
+                    p.sample_qpc.store(qpc_nanos(), Ordering::Release);
+                    attempt_frames += frames as u64;
+                    sub += 1;
+                    if sub == k {
+                        sub = 0;
+                        index ^= 1;
+                    }
+                    rounds -= 1;
+                }
+                if dead {
                     break;
                 }
-                let off = sub as usize * frames;
-                write_frames(
-                    data,
-                    p.asio_bufs[index as usize].add(off),
-                    p.asio_bufs[2 + index as usize].add(off),
-                    frames,
-                    ch,
-                    session.fmt,
-                );
-                com_call!(session.render, IAudioRenderClientVtbl, ReleaseBuffer, dev_frames, 0);
-
-                if kick >= 0 {
-                    fill_request.store(kick, Ordering::Release);
-                    SetEvent(fill_event.0);
-                    kick = -1;
-                }
-                p.sample_pos.fetch_add(frames as u64, Ordering::AcqRel);
-                p.sample_qpc.store(qpc_nanos(), Ordering::Release);
-                attempt_frames += frames as u64;
-                sub += 1;
-                if sub == k {
-                    sub = 0;
-                    index ^= 1;
-                }
-                rounds -= 1;
-            }
-            if dead {
-                break;
-            }
             }
 
             com_call!(session.client, IAudioClient3Vtbl, Stop);
@@ -2209,10 +2529,11 @@ pub fn run_render(p: RenderParams) {
             let same_rate = session.rate;
             drop(session);
             session = match open_mode(p.mode, Some(next), Some(same_rate)) {
-                Ok(s) if s.rate == same_rate
-                    && s.frames <= p.asio_frames
-                    && s.frames > 0
-                    && p.asio_frames % s.frames == 0 =>
+                Ok(s)
+                    if s.rate == same_rate
+                        && s.frames <= p.asio_frames
+                        && s.frames > 0
+                        && p.asio_frames.is_multiple_of(s.frames) =>
                 {
                     s
                 }

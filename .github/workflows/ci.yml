@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # A clean Windows box with NO audio device: proves the driver refuses
+    # gracefully where the dev machine never could.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy (warnings are errors)
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test --release
+
+      - name: Build (official, no devinfo)
+        run: cargo build --release --no-default-features
+
+      - name: Smoke test (raw DLL, no device)
+        run: python tests\smoke.py target\release\rustasio.dll
+
+      - name: Leak soak (60 cycles, failure path)
+        run: python tests\soak_cycles.py 60 target\release\rustasio.dll
+
+      - name: Register / unregister (elevated runner, real HKLM)
+        shell: pwsh
+        run: |
+          $dll = (Resolve-Path target\release\rustasio.dll).Path
+          $p = Start-Process regsvr32 -ArgumentList "/s `"$dll`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "DllRegisterServer failed: $($p.ExitCode)" }
+          $clsid = 'HKLM:\SOFTWARE\Classes\CLSID\{8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB}'
+          if (-not (Test-Path "$clsid\InProcServer32")) { throw "COM key missing" }
+          $path = (Get-ItemProperty "$clsid\InProcServer32").'(default)'
+          if ($path -ne $dll) { throw "InProcServer32 = '$path', expected '$dll'" }
+          if ((Get-ItemProperty "$clsid\InProcServer32").ThreadingModel -ne 'Both') { throw "ThreadingModel" }
+          $asio = Get-ItemProperty 'HKLM:\SOFTWARE\ASIO\RustASIO'
+          if ($asio.CLSID -ne '{8B85C19A-3E4F-4D2B-9C71-52A1E4D0F3AB}') { throw "ASIO hive CLSID" }
+          if ($asio.Description -ne 'RustASIO') { throw "ASIO hive Description" }
+          Write-Host "registered: $path"
+          $p = Start-Process regsvr32 -ArgumentList "/u /s `"$dll`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "DllUnregisterServer failed: $($p.ExitCode)" }
+          if (Test-Path $clsid) { throw "COM key still present after unregister" }
+          if (Test-Path 'HKLM:\SOFTWARE\ASIO\RustASIO') { throw "ASIO key still present after unregister" }
+          # Unregistering twice must still succeed (installer re-runs).
+          $p = Start-Process regsvr32 -ArgumentList "/u /s `"$dll`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "second unregister failed: $($p.ExitCode)" }
+          Write-Host "unregistered cleanly"
+
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y | Out-Null
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustASIO-Setup
+          path: installer/RustASIO-Setup.exe
+          if-no-files-found: error
+
+      - name: Build (dev, devinfo)
+        run: cargo build --release

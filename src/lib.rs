@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 ThinkInSound
 
+// HRESULT is the Windows type's name; CI runs clippy with -D warnings.
+#![allow(clippy::upper_case_acronyms)]
+
 //! RustASIO — Milestone 1: a registerable x64 ASIO driver shell.
 //!
 //! Goal: appear in Ableton Live's ASIO driver list, survive instantiation
@@ -22,15 +25,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use windows_sys::core::GUID;
-use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HMODULE, WIN32_ERROR,
-};
+use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HMODULE, WIN32_ERROR};
 use windows_sys::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
+    KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 // ── identity ──────────────────────────────────────────────────────────────────
@@ -136,7 +138,8 @@ struct AsioClockSource {
 #[repr(C)]
 struct IASIOVtbl {
     // IUnknown
-    query_interface: unsafe extern "system" fn(*mut Driver, *const GUID, *mut *mut c_void) -> HRESULT,
+    query_interface:
+        unsafe extern "system" fn(*mut Driver, *const GUID, *mut *mut c_void) -> HRESULT,
     add_ref: unsafe extern "system" fn(*mut Driver) -> u32,
     release: unsafe extern "system" fn(*mut Driver) -> u32,
     // IASIO — reorder anything here and the host jumps into garbage
@@ -148,15 +151,19 @@ struct IASIOVtbl {
     stop: unsafe extern "system" fn(*mut Driver) -> AsioError,
     get_channels: unsafe extern "system" fn(*mut Driver, *mut i32, *mut i32) -> AsioError,
     get_latencies: unsafe extern "system" fn(*mut Driver, *mut i32, *mut i32) -> AsioError,
-    get_buffer_size: unsafe extern "system" fn(*mut Driver, *mut i32, *mut i32, *mut i32, *mut i32) -> AsioError,
+    get_buffer_size:
+        unsafe extern "system" fn(*mut Driver, *mut i32, *mut i32, *mut i32, *mut i32) -> AsioError,
     can_sample_rate: unsafe extern "system" fn(*mut Driver, f64) -> AsioError,
     get_sample_rate: unsafe extern "system" fn(*mut Driver, *mut f64) -> AsioError,
     set_sample_rate: unsafe extern "system" fn(*mut Driver, f64) -> AsioError,
-    get_clock_sources: unsafe extern "system" fn(*mut Driver, *mut AsioClockSource, *mut i32) -> AsioError,
+    get_clock_sources:
+        unsafe extern "system" fn(*mut Driver, *mut AsioClockSource, *mut i32) -> AsioError,
     set_clock_source: unsafe extern "system" fn(*mut Driver, i32) -> AsioError,
-    get_sample_position: unsafe extern "system" fn(*mut Driver, *mut AsioSamples, *mut AsioSamples) -> AsioError,
+    get_sample_position:
+        unsafe extern "system" fn(*mut Driver, *mut AsioSamples, *mut AsioSamples) -> AsioError,
     get_channel_info: unsafe extern "system" fn(*mut Driver, *mut AsioChannelInfo) -> AsioError,
-    create_buffers: unsafe extern "system" fn(*mut Driver, *mut c_void, i32, i32, *mut c_void) -> AsioError,
+    create_buffers:
+        unsafe extern "system" fn(*mut Driver, *mut c_void, i32, i32, *mut c_void) -> AsioError,
     dispose_buffers: unsafe extern "system" fn(*mut Driver) -> AsioError,
     control_panel: unsafe extern "system" fn(*mut Driver) -> AsioError,
     future: unsafe extern "system" fn(*mut Driver, i32, *mut c_void) -> AsioError,
@@ -355,7 +362,9 @@ fn input_disabled() -> bool {
 /// Rewrite the config with the panel's picks. Known keys are replaced, any
 /// other lines preserved; no device means "follow the Windows default".
 fn write_user_config(device: Option<&str>, input: Option<&str>, mode: &str, buffer: Option<i32>) {
-    let Some(profile) = std::env::var_os("USERPROFILE") else { return };
+    let Some(profile) = std::env::var_os("USERPROFILE") else {
+        return;
+    };
     let mut path = std::path::PathBuf::from(profile);
     path.push("RustASIO.toml");
     let existing = std::fs::read_to_string(&path).unwrap_or_default();
@@ -390,7 +399,11 @@ fn write_user_config(device: Option<&str>, input: Option<&str>, mode: &str, buff
 /// this key is how the user picks until the panel dialog lands.
 fn preferred_frames(period: i32) -> i32 {
     let want = config_value("buffer")
-        .and_then(|v| v.split_whitespace().next().and_then(|n| n.parse::<i32>().ok()))
+        .and_then(|v| {
+            v.split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<i32>().ok())
+        })
         .unwrap_or(period);
     let mut best = period;
     for k in [2, 4] {
@@ -591,6 +604,17 @@ unsafe extern "system" fn drv_get_error_message(_this: *mut Driver, text: *mut u
         "RustASIO: device is held exclusively by another application - \
          close it or pick a different device in the control panel"
             .to_string()
+    } else if hr == 0x80070490u32 as i32 {
+        // HRESULT_FROM_WIN32(ERROR_NOT_FOUND): GetDefaultAudioEndpoint on a
+        // machine with no active output device (CI runners, headless boxes).
+        "RustASIO: no audio output device found - connect or enable one in \
+         Windows Sound settings"
+            .to_string()
+    } else if hr == 0x88890008u32 as i32 {
+        // AUDCLNT_E_UNSUPPORTED_FORMAT
+        "RustASIO: the device accepts none of the formats RustASIO offers - \
+         try Shared mode or a different device in the control panel"
+            .to_string()
     } else {
         format!("RustASIO: WASAPI error HRESULT {:#010X}", hr as u32)
     };
@@ -730,7 +754,11 @@ unsafe extern "system" fn drv_get_latencies(
             // kAsioLatenciesChanged if the device refuses and it aggregates.
             return e.buffer_size;
         }
-        let pipeline = if e.buffer_size > period { e.buffer_size } else { 0 };
+        let pipeline = if e.buffer_size > period {
+            e.buffer_size
+        } else {
+            0
+        };
         total + pipeline
     });
     let cap_period = wasapi::CAPTURE_PERIOD.load(Ordering::Acquire) as i32;
@@ -742,7 +770,11 @@ unsafe extern "system" fn drv_get_latencies(
         }
     });
     drop(eng);
-    *input = if INPUT_AVAILABLE.load(Ordering::Acquire) == 1 { in_lat } else { 0 };
+    *input = if INPUT_AVAILABLE.load(Ordering::Acquire) == 1 {
+        in_lat
+    } else {
+        0
+    };
     *output = out;
     ASE_OK
 }
@@ -801,7 +833,12 @@ unsafe extern "system" fn drv_set_sample_rate(this: *mut Driver, rate: f64) -> A
         // re-probe happens on its way back in (rate_pending in the refresh).
         let msg = engine_of(&*this).as_ref().map(|e| e.asio_message.0);
         if let Some(msg) = msg {
-            msg(K_ASIO_RESET_REQUEST, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            msg(
+                K_ASIO_RESET_REQUEST,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
         }
         return ASE_OK;
     }
@@ -859,7 +896,11 @@ unsafe extern "system" fn drv_get_sample_position(
     // sample-derived value (perfect line, no jitter) starves the PLL of the
     // actual device rate. Before the first render round, "now" is the best
     // truth available.
-    let nanos = if latched != 0 { latched } else { wasapi::qpc_nanos() };
+    let nanos = if latched != 0 {
+        latched
+    } else {
+        wasapi::qpc_nanos()
+    };
     (*pos).hi = (samples >> 32) as u32;
     (*pos).lo = samples as u32;
     (*stamp).hi = (nanos >> 32) as u32;
@@ -1033,7 +1074,7 @@ unsafe extern "system" fn drv_create_buffers(
                 return;
             }
             ticks += 1;
-            if ticks % 4 != 0 {
+            if !ticks.is_multiple_of(4) {
                 continue; // stay killable at 250 ms, hit the disk only at 1 s
             }
             let period = PERIOD_FRAMES.load(Ordering::Acquire) as i32;
@@ -1046,7 +1087,12 @@ unsafe extern "system" fn drv_create_buffers(
                     return; // engine died while we read the config
                 }
                 unsafe {
-                    (msg.0)(K_ASIO_RESET_REQUEST, 0, std::ptr::null_mut(), std::ptr::null_mut());
+                    (msg.0)(
+                        K_ASIO_RESET_REQUEST,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
                 }
                 return; // host reopens; the next engine brings a new watcher
             }
@@ -1063,6 +1109,9 @@ unsafe extern "system" fn drv_dispose_buffers(this: *mut Driver) -> AsioError {
     if let Some(e) = engine {
         e.signal_stop_and_wait();
     }
+    // Drop the dead engine's counter handles too, or the panel keeps showing
+    // a buffer size and "capturing" for a stream that no longer exists.
+    *PANEL_STATS.lock().unwrap_or_else(PoisonError::into_inner) = None;
     ASE_OK
 }
 
@@ -1175,7 +1224,14 @@ unsafe extern "system" fn drv_control_panel(this: *mut Driver) -> AsioError {
     // reports busy while PANEL_OPEN so the DLL can't unload beneath it.
     std::thread::spawn(move || {
         panel::show(
-            &text, outputs, inputs, period, &cur_device, &cur_input, cur_mode, cur_buffer,
+            &text,
+            outputs,
+            inputs,
+            period,
+            &cur_device,
+            &cur_input,
+            cur_mode,
+            cur_buffer,
         );
         PANEL_OPEN.store(false, Ordering::Release);
     });
@@ -1207,10 +1263,16 @@ struct ClassFactory {
 
 #[repr(C)]
 struct IClassFactoryVtbl {
-    query_interface: unsafe extern "system" fn(*mut ClassFactory, *const GUID, *mut *mut c_void) -> HRESULT,
+    query_interface:
+        unsafe extern "system" fn(*mut ClassFactory, *const GUID, *mut *mut c_void) -> HRESULT,
     add_ref: unsafe extern "system" fn(*mut ClassFactory) -> u32,
     release: unsafe extern "system" fn(*mut ClassFactory) -> u32,
-    create_instance: unsafe extern "system" fn(*mut ClassFactory, *mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    create_instance: unsafe extern "system" fn(
+        *mut ClassFactory,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
     lock_server: unsafe extern "system" fn(*mut ClassFactory, i32) -> HRESULT,
 }
 
@@ -1222,7 +1284,9 @@ static FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
     lock_server: fac_lock_server,
 };
 
-static FACTORY: ClassFactory = ClassFactory { vtbl: &FACTORY_VTBL };
+static FACTORY: ClassFactory = ClassFactory {
+    vtbl: &FACTORY_VTBL,
+};
 
 // The factory is a static with an interior raw pointer; sharing it across
 // threads is fine because it is immutable and its methods are thread-safe.
@@ -1391,7 +1455,9 @@ unsafe fn set_reg_value(
 pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
     // A missing module path is a distinct failure from a denied registry write —
     // don't let it masquerade as "not elevated".
-    let Some(path) = dll_path() else { return E_UNEXPECTED };
+    let Some(path) = dll_path() else {
+        return E_UNEXPECTED;
+    };
 
     // COM hive: how the loader finds the DLL from the CLSID. Written to
     // HKLM\SOFTWARE\Classes explicitly rather than through the HKCR merged
@@ -1407,9 +1473,19 @@ pub unsafe extern "system" fn DllRegisterServer() -> HRESULT {
     let steps: [(HKEY, &str, Option<&str>, &str); 5] = [
         (HKEY_LOCAL_MACHINE, &clsid_key, None, DRIVER_NAME),
         (HKEY_LOCAL_MACHINE, &inproc_key, None, &path),
-        (HKEY_LOCAL_MACHINE, &inproc_key, Some("ThreadingModel"), "Both"),
+        (
+            HKEY_LOCAL_MACHINE,
+            &inproc_key,
+            Some("ThreadingModel"),
+            "Both",
+        ),
         (HKEY_LOCAL_MACHINE, &asio_key, Some("CLSID"), CLSID_STR),
-        (HKEY_LOCAL_MACHINE, &asio_key, Some("Description"), DRIVER_NAME),
+        (
+            HKEY_LOCAL_MACHINE,
+            &asio_key,
+            Some("Description"),
+            DRIVER_NAME,
+        ),
     ];
     for (root, key, name, data) in steps {
         let st = set_reg_value(root, key, name, data);
