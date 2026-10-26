@@ -10,7 +10,7 @@
 
 [![Download for Windows](https://img.shields.io/badge/Download_for-Windows-5ea8ff?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/ThinkInSound/RustASIO-Driver/releases/tag/v0.1.3)
 
-![Windows 10/11 x64](https://img.shields.io/badge/Windows-10_%2F_11_x64-0078d4?style=flat-square)
+![Windows 10/11, x64 and ARM](https://img.shields.io/badge/Windows-10_%2F_11,_x64_%26_ARM-0078d4?style=flat-square)
 ![Tested in Ableton Live 12](https://img.shields.io/badge/Tested_in-Ableton_Live_12-000000?style=flat-square)
 ![13 ms round trip](https://img.shields.io/badge/Round_trip-as_low_as_13_ms-3fc8a0?style=flat-square)
 

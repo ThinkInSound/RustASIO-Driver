@@ -15,10 +15,12 @@ AppPublisher=ThinkInSound
 AppPublisherURL=https://github.com/ThinkInSound/RustASIO-Driver
 ; Registration writes HKLM (COM CLSID + ASIO discovery hive) — must elevate
 PrivilegesRequired=admin
-; Real x64 Windows only. x64compatible would also admit ARM64 Windows, where
-; this x64 DLL can't load into native-ARM64 hosts.
-ArchitecturesAllowed=x64os
-ArchitecturesInstallIn64BitMode=x64os
+; x64 Windows AND Windows on ARM: ARM64 Windows runs x64 DAWs under
+; emulation and they load this x64 driver fine (confirmed on a Windows on
+; ARM machine). x64os blocked those installs outright (2026-10-26). A
+; native-ARM64 host still can't load an x64 DLL.
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 DefaultDirName={commonpf64}\{#AppName}
 DisableProgramGroupPage=yes
